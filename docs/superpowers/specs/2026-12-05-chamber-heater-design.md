@@ -1,0 +1,279 @@
+# kalico-chamber-heater: design
+
+Date: 2026-12-05 · Repo: `beattune-core/kalico-chamber-heater` · First user: honserus (Kalico, CoreXY)
+
+## Intent and why
+
+honserus heats its chamber with a 500 W PTC element (fin heater) and measures chamber air with a
+BME280. Today a Jinja `delayed_gcode` loop (`macros/chamber_heater.cfg`, 303 lines) computes the fin
+target every 10 s. Two failures drive this project:
+
+1. **Print-start overshoot.** The macro loop shares the G-code queue, so it cannot run during
+   `TEMPERATURE_WAIT`, `M190`/`M109`, `G4` or long macros like PRINT_START. At print start the fin target
+   was set to 120 °C and stayed there through Z-tilt, probing, mesh and M109. Measured 2026-12-04 (ABS,
+   goal 65 °C): chamber peaked at 71.4 °C; holding 65 °C needs only ~72 °C fins.
+2. **Door-open shutdown.** Opening the door (2026-12-04 23:57) let the PTC fans pull room air through
+   the fins. At full power the fins fell 114 → 74 °C in ~35 s, the fin target was still 120, and
+   `verify_heater heater_chamber` shut Klipper down ("not heating at expected rate"). User confirmed:
+   door, not the 150 °C thermal switch.
+
+The fix is a Kalico plugin that runs the chamber controller on Klipper's reactor timer, which keeps
+running during G-code waits. It should be publishable later for other users, so nothing
+honserus-specific is hard-coded.
+
+## Goals
+
+- Chamber holds its goal with overshoot ≤ ~1.5 °C, including across PRINT_START.
+- `M191` is a real, cancellable wait with a configurable timeout, and heating continues while it waits.
+- An open door pauses heating instead of shutting Klipper down.
+- A dead heater or detached fin thermistor is still caught (see Safety).
+- Generic config so other printers can use it; README written for strangers.
+- Tested controller logic, replaying real honserus log data.
+
+## Non-goals
+
+- No legacy support for the old macros, `CHAMBER=`/`CHAMBER_MIN=` print-start params or `_CHAMBER_HEATUP_WAIT`.
+- No autotune/calibration command in v1 (gains are tuned by hand with a runtime command).
+- No exhaust/vent fan control, no CPAP-flap coupling (the flap only routes air; the module ignores it).
+- No CI in v1 (tests run locally).
+
+## Anti-goals
+
+- A wait that can hang forever, or an error that stops a print because of a transient (door) event the module could ride out.
+- Weakening heater fault detection compared to today.
+- Overwriting a fin target the user set by hand while the module is idle.
+- A test suite of copy-pasted test functions that breaks whenever a config option is added.
+
+## Constraints
+
+- Kalico fork (`beattune-core/kalico`, honserus `~/klipper`), Python 3.13 in `~/klippy-env`.
+- Kalico loads plugins from `klippy/plugins/` via `pkgutil.iter_modules`, so a package directory works.
+  A plugin name that also exists in `klippy/extras` is an error; `chamber_heater` is free.
+- Kalico has no native `M141`/`M191`. Waits should use `gcmd.wait_while(check)` like `TEMPERATURE_WAIT`
+  in `klippy/extras/heaters.py`, so print cancel interrupts them.
+- **`verify_heater` is nearly blind to a moving target.** In `klippy/extras/verify_heater.py`, while the
+  fins are more than `hysteresis` below target, any target change re-enters "approaching" mode
+  (only +`heating_gain` °C needed within `check_gain_time`, 900 s on honserus), and `last_target` only
+  updates when the heater is in range. A controller that moves the fin target every cycle therefore
+  defeats the "can't maintain target" check. The module must carry its own heater watchdog (Safety).
+- No runtime dependencies beyond Klipper/Kalico. Controller logic must import without klippy so tests run
+  on Windows (uv Python) and on the Pi.
+
+## Hardware on honserus (reference config, not code defaults)
+
+- `[heater_generic heater_chamber]`: PTC on SSR PA3, NTC 3950 on PF4 in the fins (reads fin, not air),
+  Klipper PID `pid_v`, `max_temp 150`, `[verify_heater heater_chamber]` hysteresis 15, max_error 600,
+  check_gain_time 900, heating_gain 1. Best fin temp ever at full power: ~114 °C.
+- `[heater_fan chamber_heater_fan]` PD13 (two 5032 fans through the PTC), heater_temp 50.
+- `[heater_generic chamber]`: BME280 on a virtual pin (fake heater, never heats). Its target is the
+  chamber goal and Mainsail's chamber field; max_temp 90; `[verify_heater chamber]` hysteresis 150.
+- A non-monitored 150 °C thermal switch on the PTC (normally closed). Never trip it.
+
+## Approaches
+
+**Control law** (picked B)
+- A. Straight port of the macro formula, 10 s cycle. Known behaviour, keeps its quirks (i_band integral).
+- **B. Two-stage controller:** outer PI on chamber air sets the fin target; Klipper's PID holds the fins.
+  Anti-windup by conditional integration. Same structure as the macro, cleaned up. Picked: removes the
+  reasons for the old burst/handoff/rate-limit workarounds instead of porting them.
+
+**How the goal reaches the printer** (picked B)
+- A. Orca "activate temperature control" alone: Orca writes `M191` at the top of the file, before the
+  start G-code, so the chamber heats with the bed cold and PRINT_START loses control of the heat-up.
+- **B. `M141 S[chamber_temperature]` in Orca's machine start G-code before `PRINT_START`.** Orca then
+  emits no `M191` of its own (`custom_gcode_sets_temperature` check in Orca `GCode.cpp` ~L4413).
+  PRINT_START_HEATSOAK reads the goal and runs bed + park + fan + `M191`. Picked: keeps bed-assisted heat-up.
+
+**Door open** (picked A)
+- **A. Detect and pause:** fins falling fast at full power → fin target 0, controller state held,
+  resume once fins are stable. Picked: rides out the door, saves power, keeps fault detection.
+- B. Leash the fin target to fin temp + ~10 °C: no detection, but verify_heater goes blind.
+- C. Loosen verify_heater: weakens fault detection permanently; a long opening still trips.
+
+**Rejected earlier:** macro fixes first (all thrown away once the module is live; background in
+`docs/background/2026-12-05-chamber-handoff-fix-design.md`); adopting
+Nesquirt/Smart_Heated_Chamber_For_Klipper (same delayed_gcode freeze, its M191 schedules then blocks its
+own loop, overrides `SET_HEATER_TEMPERATURE` globally, different hardware model); a `delayed_gcode`
+loop in the module (the root cause).
+
+## Design
+
+### Shape
+
+- Plugin package `chamber_heater/` (symlinked into `klippy/plugins/chamber_heater`), config section
+  `[chamber_heater]`.
+- Two layers:
+  - **Core** (pure Python, no klippy imports): controller, safety model, door detector, watchdog,
+    wait-condition. Takes plain numbers in, returns decisions out. Owns all timing via `eventtime`
+    arguments, never reads clocks itself.
+  - **Glue** (Klipper): config parsing, reactor timer, object lookups, G-code commands, status, stats.
+    Nothing in the glue decides control behaviour.
+- `install.sh` (symlink, git-exclude in the Klipper checkout, Moonraker `update_manager` snippet in README),
+  `examples/chamber_heater.cfg`, README.
+
+### Config (`[chamber_heater]`)
+
+All names are proposals; builder may rename for consistency. Honserus values in brackets where they
+differ from the generic default.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `fin_heater` | heater the module drives | required [`heater_chamber`] |
+| `chamber_sensor` | air sensor object; if it is a `heater_generic`, its target is the goal | required [`heater_generic chamber`] |
+| `cycle_time` | controller period, s | 2.0 |
+| `kp` | °C fin per °C chamber error | 5.0 |
+| `ki` | °C fin per °C·s | 0.015 (= old 0.15 per 10 s cycle) |
+| `bias` | fin offset over goal, °C | 10.0 |
+| `integral_max` | integral clamp, °C (lower clamp 0) | 40.0 |
+| `min_fin_delta` | fin target below chamber + this → 0 | 2.0 |
+| `ratio`, `body_max` | thermal-switch model: cap = chamber + (body_max − chamber)/ratio | 1.0, 120 (no generic default for body_max: required) |
+| `max_fin_temp` | absolute fin ceiling (old `air_max`) | required [120] |
+| `wait_tolerance` | `M191` releases at goal − this | 1.0 |
+| `wait_timeout` | `M191` timeout, min; 0 = none | 60 |
+| `door_pwm` | "full power" threshold | 0.95 |
+| `door_fall_rate` | fin fall rate at full power that means door, °C/s | 0.5 |
+| `door_window` | averaging window for that rate, s | 10 |
+| `resume_stable_rate`, `resume_time` | resume when \|fin rate\| < rate for this long | 0.05 °C/s, 30 s |
+| `min_pause_time` | minimum door pause, s | 60 |
+| `watchdog_gain`, `watchdog_time` | at full power and well below target, fins must rise this much within this time | 2 °C, 300 s |
+
+Validate ranges at config load (e.g. `ratio > 0`, `max_fin_temp` ≤ fin heater `max_temp`).
+
+### Controller cycle (every `cycle_time`)
+
+Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
+
+1. **G ≤ 0 (off):** if the module was driving the fins, set fin target 0 once and reset state
+   (integral 0, door/watchdog cleared). Then idle without touching the fin heater, so a hand-set fin
+   target survives.
+2. **Paused (door):** fin target stays 0; integral frozen; see Door.
+3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
+   cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
+   If target < Tc + min_fin_delta → 0.
+   Integrate (I += ki·e·dt, clamp [0, integral_max]) only when it doesn't push further into a clamp:
+   skip when target == cap and e > 0, or target == 0 and e < 0.
+4. Write the fin target when it differs by ≥ 0.1 °C from the fin heater's *actual* current target.
+   While the goal is > 0 the module owns the fin heater: a hand-set fin target is overwritten on the
+   next cycle (documented: set the goal to 0 to drive the PTC by hand). *(Builder-check call.)*
+
+**Goal source** *(builder-check call)*: if `chamber_sensor` is a `heater_generic`, the goal is read
+from its `.target` every cycle, so Mainsail and `SET_HEATER_TEMPERATURE` changes take effect;
+`M141` above its `max_temp` errors (Klipper's own check). For a plain sensor the goal lives in the
+module and is lost on restart.
+
+The old burst, handoff, 8 °C/cycle rate limit and on/off hysteresis are dropped: the loop runs
+continuously, so they have no job. If tuning on the printer shows ringing, the builder may add an
+optional rate limit (default off).
+
+TURN_OFF_HEATERS needs no special handling: it sets the fake chamber heater's target to 0, so the next
+cycle goes to step 1, and it zeroes the fin heater directly.
+
+### Door detection and pause
+
+- Trigger: P ≥ `door_pwm` and fin fall rate over `door_window` ≥ `door_fall_rate`. Dec 4 data:
+  ~1.1 °C/s; in normal operation the fins never fall at full power.
+- Pause: fin target 0, integral frozen, message once ("chamber_heater: fins cooling fast at full power -
+  door open? heating paused"), status `state: door_paused`.
+- Resume: at least `min_pause_time` (default 60 s) in pause, and |fin rate| < `resume_stable_rate`
+  for `resume_time`, then normal control from the frozen state. Unpowered fins settle within about a
+  minute even with the door still open, so resume alone can't prove the door is closed. If it is still
+  open, the fins rise slowly and plateau at full power, and the watchdog (below) handles that case.
+  *(Builder-check call: min_pause_time added.)*
+- The `M191` timeout keeps counting while paused.
+
+### Manual pause (user requirement)
+
+For opening the door mid-print on purpose, before the fins can trip anything:
+- `CHAMBER_HEATER_PAUSE`: fin target 0, integral frozen, watchdog and door detection disarmed, status
+  `state: paused`, one message. Stays paused until resumed; no automatic resume.
+- `CHAMBER_HEATER_RESUME`: back to normal control from the frozen state; the watchdog re-arms from
+  the current fin temperature.
+- *(My call:)* a new goal via `M141`/`M191`, a goal of 0, or `TURN_OFF_HEATERS` clears a manual pause,
+  so the next print never starts silently paused. Pausing while the goal is 0 is a no-op with a message.
+- The `M191` timeout keeps counting while paused.
+- Python commands don't show up as Mainsail macro buttons, so the honserus config adds thin
+  `gcode_macro` wrappers (rollout below).
+
+Watchdog response stays a Klipper shutdown (user decision, 2026-12-05): the manual pause is the way to
+open the door without risking it; automatic door detection is the safety net for when it's forgotten.
+
+### Safety
+
+- **Own heater watchdog** (because verify_heater can't watch a moving target): while P ≥ `door_pwm`
+  and Tf < target − 5, the fins must rise by `watchdog_gain` within `watchdog_time`. Otherwise the
+  module calls `printer.invoke_shutdown` with a clear message naming the fin heater.
+  Not armed while paused. Window rule *(builder-check call)*: arm when the condition starts, reference
+  = Tf at arming; when Tf ≥ reference + `watchdog_gain`, re-arm with the new Tf as reference (so a slow
+  steady rise passes); disarm and reset when the condition breaks (P < `door_pwm` or Tf ≥ target − 5).
+  Target changes do not reset it.
+- Over-temperature *(builder-check call)*: the module adds no hard over-temp action beyond the cap;
+  the fin heater's own `max_temp` (Klipper shutdown) covers it. A detached fin thermistor looks like a door event first (heater turns off,
+  which is safe); after resume it can't rise, so the watchdog fires.
+- verify_heater on the fin heater stays in the user's config as a backstop.
+- Cap from the thermal-switch model is applied every cycle (`ratio` 1.0 on honserus; it is a model,
+  not a free knob; lowering it below 1 needs real trip data, documented in the README).
+- Chamber sensor reading invalid/missing → fin target 0 and status `fault`; recovers automatically
+  when readings are valid again; a running `M191` keeps waiting (its timeout covers it). *(Builder-check call.)*
+- Klipper shutdown: the reactor stops and Klipper turns heaters off; the module must not fight that.
+
+### G-code interface
+
+- `M141 S<t>`: set goal (no wait). S0 → off. If the chamber sensor is a `heater_generic`, set its
+  target (so Mainsail shows it and its `max_temp` applies); otherwise store the goal in the module.
+- `M191 S<t>`: set goal, then wait until Tc ≥ t − `wait_tolerance`. Uses `gcmd.wait_while`, so
+  cancel interrupts it; reports temperatures like M105 while waiting. On timeout raises a G-code error
+  (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
+  *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
+  during the wait retargets it and a goal of 0 ends it. It keeps waiting through a door pause.
+  `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a door
+  left open then waits until cancelled. A goal the cap can't reach ends in the timeout.
+- `CHAMBER_HEATER_STATUS`: one-line summary (state, goal, chamber, fin target/temp, P and I terms, cap).
+- `SET_CHAMBER_HEATER KP= KI= BIAS= …`: runtime tuning, not persisted (the user edits the config after).
+- `CHAMBER_HEATER_PAUSE` / `CHAMBER_HEATER_RESUME`: see Manual pause.
+- Status object `chamber_heater`: state (`off|heating|holding|paused|door_paused|fault`), goal, fin_target,
+  cap, integral, p_term, waiting, door/watchdog info.
+- Implement `stats(eventtime)` so Klipper's per-second `Stats` lines in klippy.log carry the module's
+  state, fin target, integral and cap; future log replays and tuning depend on this.
+
+### honserus rollout (live config, not in the repo)
+
+- Install the plugin, add Moonraker `[update_manager chamber_heater]`.
+- `macros/chamber_heater.cfg` → only the `[chamber_heater]` section with honserus values; delete the
+  state macro, loop, `_CHAMBER_HEATUP_WAIT`, `_HEATSOAK_CORE`, Jinja `M141`/`M191`. `HEATSOAK`
+  (standalone) calls `M191` directly. Add Mainsail buttons: `gcode_macro CHAMBER_PAUSE` /
+  `CHAMBER_RESUME` wrapping the module commands.
+- `PRINT_START_SETTINGS`: drop `CHAMBER`/`CHAMBER_MIN` and the related variables.
+- `PRINT_START_HEATSOAK`: goal = `printer['heater_generic chamber'].target`. Goal 0 → unchanged
+  bed-only branch. Otherwise: bed 110, park, `M106 S255`, `M191 S<goal>`, 5-min soak only if the
+  chamber was below goal − wait_tolerance at PRINT_START, then `M190`.
+- User changes Orca: machine start G-code gets `M141 S[chamber_temperature]` before `PRINT_START`,
+  "activate temperature control" behaviour as in Approaches B.
+- Restart Klipper, poll `/printer/info` until ready.
+- Verify on the printer: one cold and one preheated ABS print start (overshoot ≤ ~1.5 °C, wait always
+  releases); door opened during heat-up (pause message, no shutdown, resumes after closing);
+  `M191` with a 1-min timeout and the chamber cold (clean error); `TURN_OFF_HEATERS` (fins to 0);
+  `CHAMBER_PAUSE`, door open mid-print, `CHAMBER_RESUME` (no door trigger, no shutdown).
+
+### Tests (user requirement: robust, extended rather than duplicated)
+
+- pytest, core only; runs with `uv run pytest` on Windows and python3 on the Pi. No CI.
+- One fixture/builder for config (defaults in one place; tests override only what they care about), so
+  adding an option never breaks existing tests.
+- Parametrized tables for controller cases (cold start, near goal, above goal, cap active, goal 0,
+  invalid sensor) instead of one function per case.
+- A small first-order plant simulation (fins + chamber) to check closed-loop properties: reaches goal,
+  overshoot bound, no integral windup, door pause/resume, watchdog fires on a dead heater, not on a
+  slow-rising heater, manual pause/resume (no watchdog or door trigger while paused; cleared by a new
+  goal).
+- Log replays: trimmed `Stats` extracts from honserus klippy.log in `tests/data/` (Dec 4 door event
+  around t=21148–21550; a steady hold around t=19200–21100; the Dec 3 fin drop around t=6960–7130, cause
+  unconfirmed). Assert behaviour (door detected within N s; no false door during hold), not internals.
+- Assert behaviour and invariants, not exact intermediate numbers, so retuning defaults doesn't break tests.
+
+## Left to the builder
+
+- Exact package/module layout inside `chamber_heater/`, class names, status field names.
+- Plant-model constants for the sim (fit loosely to the log data).
+- Whether `M191` reports temps via the heaters object's M105 formatter or its own.
+- Message wording; README structure.
+- Install script details (mirror `~/cpap-flap` / CFlap's approach).
