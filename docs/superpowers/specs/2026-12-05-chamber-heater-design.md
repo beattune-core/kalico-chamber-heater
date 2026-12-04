@@ -25,7 +25,7 @@ honserus-specific is hard-coded.
 
 - Chamber holds its goal with overshoot ≤ ~1.5 °C, including across PRINT_START.
 - `M191` is a real, cancellable wait with a configurable timeout, and heating continues while it waits.
-- An open door pauses heating instead of shutting Klipper down.
+- A pause command lets the user open the door mid-print without a shutdown.
 - A dead heater or detached fin thermistor is still caught (see Safety).
 - Generic config so other printers can use it; README written for strangers.
 - Tested controller logic, replaying real honserus log data.
@@ -39,7 +39,7 @@ honserus-specific is hard-coded.
 
 ## Anti-goals
 
-- A wait that can hang forever, or an error that stops a print because of a transient (door) event the module could ride out.
+- A wait that can hang forever (unless the user set `wait_timeout = 0`).
 - Weakening heater fault detection compared to today.
 - Overwriting a fin target the user set by hand while the module is idle.
 - A test suite of copy-pasted test functions that breaks whenever a config option is added.
@@ -84,11 +84,14 @@ honserus-specific is hard-coded.
   emits no `M191` of its own (`custom_gcode_sets_temperature` check in Orca `GCode.cpp` ~L4413).
   PRINT_START_HEATSOAK reads the goal and runs bed + park + fan + `M191`. Picked: keeps bed-assisted heat-up.
 
-**Door open** (picked A)
-- **A. Detect and pause:** fins falling fast at full power → fin target 0, controller state held,
-  resume once fins are stable. Picked: rides out the door, saves power, keeps fault detection.
+**Door open** (picked D)
+- A. Detect and pause automatically (fins falling fast at full power). Chosen first, then dropped by
+  the user in favour of D: heuristics plus resume logic, and a door left open still ends in a shutdown.
 - B. Leash the fin target to fin temp + ~10 °C: no detection, but verify_heater goes blind.
 - C. Loosen verify_heater: weakens fault detection permanently; a long opening still trips.
+- **D. Manual pause command** (`CHAMBER_HEATER_PAUSE`/`RESUME`), pressed before opening the door.
+  Picked by the user. Forgetting it: the watchdog shuts Klipper down after ~`watchdog_time`, which
+  the user accepts (same outcome as today, later).
 
 **Rejected earlier:** macro fixes first (all thrown away once the module is live; background in
 `docs/background/2026-12-05-chamber-handoff-fix-design.md`); adopting
@@ -103,7 +106,7 @@ loop in the module (the root cause).
 - Plugin package `chamber_heater/` (symlinked into `klippy/plugins/chamber_heater`), config section
   `[chamber_heater]`.
 - Two layers:
-  - **Core** (pure Python, no klippy imports): controller, safety model, door detector, watchdog,
+  - **Core** (pure Python, no klippy imports): controller, safety model, pause state, watchdog,
     wait-condition. Takes plain numbers in, returns decisions out. Owns all timing via `eventtime`
     arguments, never reads clocks itself.
   - **Glue** (Klipper): config parsing, reactor timer, object lookups, G-code commands, status, stats.
@@ -130,11 +133,7 @@ differ from the generic default.
 | `max_fin_temp` | absolute fin ceiling (old `air_max`) | required [120] |
 | `wait_tolerance` | `M191` releases at goal − this | 1.0 |
 | `wait_timeout` | `M191` timeout, min; 0 = none | 60 |
-| `door_pwm` | "full power" threshold | 0.95 |
-| `door_fall_rate` | fin fall rate at full power that means door, °C/s | 0.5 |
-| `door_window` | averaging window for that rate, s | 10 |
-| `resume_stable_rate`, `resume_time` | resume when \|fin rate\| < rate for this long | 0.05 °C/s, 30 s |
-| `min_pause_time` | minimum door pause, s | 60 |
+| `full_power` | fin power at/above which the watchdog counts it as full power | 0.95 |
 | `watchdog_gain`, `watchdog_time` | at full power and well below target, fins must rise this much within this time | 2 °C, 300 s |
 
 Validate ranges at config load (e.g. `ratio > 0`, `max_fin_temp` ≤ fin heater `max_temp`).
@@ -144,9 +143,9 @@ Validate ranges at config load (e.g. `ratio > 0`, `max_fin_temp` ≤ fin heater 
 Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
 
 1. **G ≤ 0 (off):** if the module was driving the fins, set fin target 0 once and reset state
-   (integral 0, door/watchdog cleared). Then idle without touching the fin heater, so a hand-set fin
-   target survives.
-2. **Paused (door):** fin target stays 0; integral frozen; see Door.
+   (integral 0, watchdog and pause cleared). Then idle without touching the fin heater, so a hand-set
+   fin target survives.
+2. **Paused:** fin target stays 0; integral frozen; see Manual pause.
 3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
    cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
    If target < Tc + min_fin_delta → 0.
@@ -168,23 +167,10 @@ optional rate limit (default off).
 TURN_OFF_HEATERS needs no special handling: it sets the fake chamber heater's target to 0, so the next
 cycle goes to step 1, and it zeroes the fin heater directly.
 
-### Door detection and pause
-
-- Trigger: P ≥ `door_pwm` and fin fall rate over `door_window` ≥ `door_fall_rate`. Dec 4 data:
-  ~1.1 °C/s; in normal operation the fins never fall at full power.
-- Pause: fin target 0, integral frozen, message once ("chamber_heater: fins cooling fast at full power -
-  door open? heating paused"), status `state: door_paused`.
-- Resume: at least `min_pause_time` (default 60 s) in pause, and |fin rate| < `resume_stable_rate`
-  for `resume_time`, then normal control from the frozen state. Unpowered fins settle within about a
-  minute even with the door still open, so resume alone can't prove the door is closed. If it is still
-  open, the fins rise slowly and plateau at full power, and the watchdog (below) handles that case.
-  *(Builder-check call: min_pause_time added.)*
-- The `M191` timeout keeps counting while paused.
-
 ### Manual pause (user requirement)
 
 For opening the door mid-print on purpose, before the fins can trip anything:
-- `CHAMBER_HEATER_PAUSE`: fin target 0, integral frozen, watchdog and door detection disarmed, status
+- `CHAMBER_HEATER_PAUSE`: fin target 0, integral frozen, watchdog disarmed, status
   `state: paused`, one message. Stays paused until resumed; no automatic resume.
 - `CHAMBER_HEATER_RESUME`: back to normal control from the frozen state; the watchdog re-arms from
   the current fin temperature.
@@ -194,21 +180,20 @@ For opening the door mid-print on purpose, before the fins can trip anything:
 - Python commands don't show up as Mainsail macro buttons, so the honserus config adds thin
   `gcode_macro` wrappers (rollout below).
 
-Watchdog response stays a Klipper shutdown (user decision, 2026-12-05): the manual pause is the way to
-open the door without risking it; automatic door detection is the safety net for when it's forgotten.
+There is no automatic door detection (user decision, 2026-12-05). Watchdog response stays a Klipper
+shutdown: the manual pause is the way to open the door; forgetting it ends in a watchdog shutdown.
 
 ### Safety
 
-- **Own heater watchdog** (because verify_heater can't watch a moving target): while P ≥ `door_pwm`
+- **Own heater watchdog** (because verify_heater can't watch a moving target): while P ≥ `full_power`
   and Tf < target − 5, the fins must rise by `watchdog_gain` within `watchdog_time`. Otherwise the
   module calls `printer.invoke_shutdown` with a clear message naming the fin heater.
   Not armed while paused. Window rule *(builder-check call)*: arm when the condition starts, reference
   = Tf at arming; when Tf ≥ reference + `watchdog_gain`, re-arm with the new Tf as reference (so a slow
-  steady rise passes); disarm and reset when the condition breaks (P < `door_pwm` or Tf ≥ target − 5).
+  steady rise passes); disarm and reset when the condition breaks (P < `full_power` or Tf ≥ target − 5).
   Target changes do not reset it.
 - Over-temperature *(builder-check call)*: the module adds no hard over-temp action beyond the cap;
-  the fin heater's own `max_temp` (Klipper shutdown) covers it. A detached fin thermistor looks like a door event first (heater turns off,
-  which is safe); after resume it can't rise, so the watchdog fires.
+  the fin heater's own `max_temp` (Klipper shutdown) covers it. A detached fin thermistor reads low and can't rise at full power, so the watchdog fires.
 - verify_heater on the fin heater stays in the user's config as a backstop.
 - Cap from the thermal-switch model is applied every cycle (`ratio` 1.0 on honserus; it is a model,
   not a free knob; lowering it below 1 needs real trip data, documented in the README).
@@ -224,14 +209,14 @@ open the door without risking it; automatic door detection is the safety net for
   cancel interrupts it; reports temperatures like M105 while waiting. On timeout raises a G-code error
   (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
   *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
-  during the wait retargets it and a goal of 0 ends it. It keeps waiting through a door pause.
-  `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a door
-  left open then waits until cancelled. A goal the cap can't reach ends in the timeout.
+  during the wait retargets it and a goal of 0 ends it. It keeps waiting through a manual pause.
+  `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a pause
+  left on then waits until cancelled. A goal the cap can't reach ends in the timeout.
 - `CHAMBER_HEATER_STATUS`: one-line summary (state, goal, chamber, fin target/temp, P and I terms, cap).
 - `SET_CHAMBER_HEATER KP= KI= BIAS= …`: runtime tuning, not persisted (the user edits the config after).
 - `CHAMBER_HEATER_PAUSE` / `CHAMBER_HEATER_RESUME`: see Manual pause.
-- Status object `chamber_heater`: state (`off|heating|holding|paused|door_paused|fault`), goal, fin_target,
-  cap, integral, p_term, waiting, door/watchdog info.
+- Status object `chamber_heater`: state (`off|heating|holding|paused|fault`), goal, fin_target,
+  cap, integral, p_term, waiting, watchdog info.
 - Implement `stats(eventtime)` so Klipper's per-second `Stats` lines in klippy.log carry the module's
   state, fin target, integral and cap; future log replays and tuning depend on this.
 
@@ -250,9 +235,9 @@ open the door without risking it; automatic door detection is the safety net for
   "activate temperature control" behaviour as in Approaches B.
 - Restart Klipper, poll `/printer/info` until ready.
 - Verify on the printer: one cold and one preheated ABS print start (overshoot ≤ ~1.5 °C, wait always
-  releases); door opened during heat-up (pause message, no shutdown, resumes after closing);
+  releases);
   `M191` with a 1-min timeout and the chamber cold (clean error); `TURN_OFF_HEATERS` (fins to 0);
-  `CHAMBER_PAUSE`, door open mid-print, `CHAMBER_RESUME` (no door trigger, no shutdown).
+  `CHAMBER_PAUSE`, door open mid-print, `CHAMBER_RESUME` (no shutdown).
 
 ### Tests (user requirement: robust, extended rather than duplicated)
 
@@ -262,12 +247,13 @@ open the door without risking it; automatic door detection is the safety net for
 - Parametrized tables for controller cases (cold start, near goal, above goal, cap active, goal 0,
   invalid sensor) instead of one function per case.
 - A small first-order plant simulation (fins + chamber) to check closed-loop properties: reaches goal,
-  overshoot bound, no integral windup, door pause/resume, watchdog fires on a dead heater, not on a
-  slow-rising heater, manual pause/resume (no watchdog or door trigger while paused; cleared by a new
+  overshoot bound, no integral windup, watchdog fires on a dead heater, not on a
+  slow-rising heater, manual pause/resume (no watchdog trigger while paused; cleared by a new
   goal).
-- Log replays: trimmed `Stats` extracts from honserus klippy.log in `tests/data/` (Dec 4 door event
+- Log replays: trimmed `Stats` extracts from honserus klippy.log in `tests/data/` (Dec 4 heat-up and door event
   around t=21148–21550; a steady hold around t=19200–21100; the Dec 3 fin drop around t=6960–7130, cause
-  unconfirmed). Assert behaviour (door detected within N s; no false door during hold), not internals.
+  unconfirmed). Assert behaviour (no false watchdog during the heat-up ramp or the hold; the watchdog would catch
+  the Dec 4 door fall if it lasted past `watchdog_time`), not internals.
 - Assert behaviour and invariants, not exact intermediate numbers, so retuning defaults doesn't break tests.
 
 ## Left to the builder
