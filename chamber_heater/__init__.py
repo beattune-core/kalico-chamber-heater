@@ -28,6 +28,41 @@ class _Wait:
         self.sd = False  # this wait is the running SD print line
 
 
+class _SdDispatch:
+    """Stands in for virtual_sdcard's gcode object and notes which greenlet
+    runs the current SD line. Every other attribute goes to the real one.
+
+    Each top-level command runs in its own reactor greenlet, and a command
+    keeps that greenlet while it waits without the G-code lock. So a wait in
+    this greenlet belongs to the SD line, and a console command typed while
+    the SD line sits in any lock-free wait (this module's, manual_probe's,
+    ...) runs in a different one."""
+
+    def __init__(self, gcode) -> None:
+        self._gcode = gcode
+        self.greenlet = None
+
+    def run_script(self, script):
+        import greenlet  # Kalico's reactor dependency; kept out of the tests' imports
+
+        prev = self.greenlet
+        self.greenlet = greenlet.getcurrent()
+        try:
+            return self._gcode.run_script(script)
+        finally:
+            self.greenlet = prev
+
+    def is_current(self) -> bool:
+        if self.greenlet is None:
+            return False
+        import greenlet
+
+        return self.greenlet is greenlet.getcurrent()
+
+    def __getattr__(self, name):
+        return getattr(self._gcode, name)
+
+
 class ChamberHeater:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -59,6 +94,7 @@ class ChamberHeater:
         # One entry per running M191 / CHAMBER_HEATER_WAIT (a console wait can
         # overlap a macro wait); each holds that wait's abort reason.
         self._waits: list[_Wait] = []
+        self._sd_dispatch: _SdDispatch | None = None
         self._shutdown = False
         self._timer = None
         self._last: Decision | None = None
@@ -126,6 +162,11 @@ class ChamberHeater:
         except SettingsError as e:
             raise self._config_error(f"chamber_heater: {e}")
         self.controller = Controller(self._settings)
+        vsd = self.printer.lookup_object("virtual_sdcard", None)
+        if vsd is not None and hasattr(vsd, "gcode"):
+            if not isinstance(vsd.gcode, _SdDispatch):
+                vsd.gcode = _SdDispatch(vsd.gcode)
+            self._sd_dispatch = vsd.gcode
 
     def _handle_ready(self):
         self._timer = self.reactor.register_timer(self._cycle, self.reactor.NOW)
@@ -268,6 +309,25 @@ class ChamberHeater:
 
     _PAUSED = "print paused"
 
+    def _clear_pause(self, pause) -> None:
+        """Drop a pause left from an SD wait that is about to end the print
+        with an error, whatever the abort reason (a cancel can overwrite
+        "print paused", and a PAUSE can follow another abort). Otherwise a
+        later RESUME would restore stale state, and a stale sd_paused (which
+        CLEAR_PAUSE leaves set) would make CANCEL_PRINT treat the ended file
+        as a paused SD print."""
+        if pause is None:
+            return
+        if not (getattr(pause, "is_paused", False) or getattr(pause, "sd_paused", False)):
+            return
+        if hasattr(pause, "sd_paused"):
+            pause.sd_paused = False
+        try:
+            self.gcode.run_script_from_command("CLEAR_PAUSE")
+        except Exception:
+            # Keep the wait's own error as the one raised.
+            logging.exception("chamber_heater: CLEAR_PAUSE failed")
+
     def _wait(self, gcmd, name: str, minimum: float | None) -> None:
         """Block the command (not the G-code lock) until the chamber is warm."""
         if self.printer.get_start_args().get("debugoutput") is not None:
@@ -284,16 +344,11 @@ class ChamberHeater:
         # Kalico's print cancel never fires the wait interrupt token, so these
         # explicit signals are how a cancel reaches the wait.
         wait = _Wait()
-        vsd = self.printer.lookup_object("virtual_sdcard", None)
-        # is_cmd_from_sd() stays true for as long as the SD line runs, also
-        # while it sits in a lock-free wait. The SD line is blocked in that
-        # wait, so a wait started while another SD wait runs came from the
-        # console.
-        wait.sd = bool(
-            vsd is not None
-            and getattr(vsd, "is_cmd_from_sd", bool)()
-            and not any(w.sd for w in self._waits)
-        )
+        # is_cmd_from_sd() stays true while the SD line sits in any lock-free
+        # wait, so it cannot tell the SD line from a console command typed
+        # meanwhile. The greenlet can, see _SdDispatch.
+        sd = self._sd_dispatch
+        wait.sd = sd is not None and sd.is_current()
         sd_print = wait.sd
         # A PAUSE during the wait runs its macro (park, SAVE_GCODE_STATE) right
         # away, but Kalico pauses an SD print only after the current line, and
@@ -333,14 +388,8 @@ class ChamberHeater:
         # a cancel, makes print_stats send error_printing as well (accepted:
         # print_stats keeps state "cancelled").
         if wait.abort is not None:
-            if wait.abort == self._PAUSED:
-                # The error ends the SD print, so the pause would otherwise
-                # stay set (and a later RESUME would restore this state).
-                # CLEAR_PAUSE leaves sd_paused set, which would make a later
-                # CANCEL_PRINT treat the ended file as a paused SD print.
-                self.gcode.run_script_from_command("CLEAR_PAUSE")
-                if hasattr(pause, "sd_paused"):
-                    pause.sd_paused = False
+            if sd_print:
+                self._clear_pause(pause)
             raise gcmd.error("%s: %s, wait aborted" % (name, wait.abort))
         if outcome["value"] is WaitOutcome.OFF:
             # Goal set to 0 on purpose (M141 S0) while the print goes on: end

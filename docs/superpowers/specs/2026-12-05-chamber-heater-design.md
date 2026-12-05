@@ -231,9 +231,10 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup and advises against `CANCEL_PRINT` there (it would turn real errors into `cancelled`). After a cancel it also
   makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
-  firing; these waits release it. During an SD print (`virtual_sdcard.is_cmd_from_sd()` when the
-  wait starts and no other SD wait runs; the flag stays set while the SD line sits in its lock-free
-  wait, so a console wait started then must not count as the SD line) each check pushes `idle_timeout.timeout_timer`
+  firing; these waits release it. During an SD print (the wait runs in the reactor greenlet that runs
+  the current SD line: at connect the module wraps `virtual_sdcard.gcode` so `run_script` notes that
+  greenlet. `is_cmd_from_sd()` is not enough, as it stays set while the SD line sits in any lock-free
+  wait, also manual_probe's, and a console wait started then must not count as the SD line) each check pushes `idle_timeout.timeout_timer`
   to now + max(`idle_timeout`, 2 s) while the state is `Ready` (the floor covers checks 1 s apart), so it fires at the earliest one window after the
   wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
   written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
@@ -248,9 +249,11 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   `PRINT_START` run would print from the park position and a later `RESUME` would restore stale
   state. So in an SD print a change of `pause_resume.is_paused` to true during the wait (checked as a
   transition each second, so a RESUME then PAUSE inside the wait counts) aborts it (`print paused`).
-  The error ends the print, so the wait runs `CLEAR_PAUSE` and resets `sd_paused` first (otherwise
-  the pause would stay set for the next print and a later `CANCEL_PRINT` would act on the ended
-  file). Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
+  Any aborted SD wait ends the print, so whatever the abort reason (a cancel can overwrite
+  `print paused`, and a PAUSE can follow another abort), if a pause is set the wait resets
+  `sd_paused` and then runs `CLEAR_PAUSE` (otherwise the pause would stay set for the next print
+  and a later `CANCEL_PRINT` would act on the ended file). A failing `CLEAR_PAUSE` is logged, so
+  the wait's own error is still the one raised. Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
   `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
