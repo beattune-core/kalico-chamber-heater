@@ -219,7 +219,7 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   `print_stats:cancelled_printing` event (sent only by `do_cancel`, never on a normal print end).
   Each running wait holds its own abort reason (`_waits` list), so overlapping waits are handled. After
   re-taking the lock (so the cancel macro has finished) an aborted wait raises
-  `<cmd>: <reason>, skipping the rest of the macro`. The raise is required: the wait runs inside the
+  `<cmd>: <reason>, wait aborted` (neutral wording: the wait may come from the console). The raise is required: the wait runs inside the
   calling macro (`PRINT_START`), whose remaining commands are already queued, and only a G-code error
   stops them. During an SD print any G-code error also runs the `[virtual_sdcard]` `on_error_gcode`.
   A goal of 0 without an abort signal (`M141 S0`, `M191 S0`, chamber target 0) ends the wait with an
@@ -227,13 +227,15 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   calls `TURN_OFF_HEATERS`, and an `SDCARD_RESET_FILE`-only cancel (Kalico rejects it while the SD
   work handler sits in the wait, `cmd_from_sd`). Must not regress to "return normally on cancel".
   The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
-  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard.
+  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard. After a cancel it also
+  makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
-  firing; these waits release it. While any wait runs, `idle_timeout.idle_timeout` is raised to
-  (time since the first wait started) + `wait_timeout` + the saved value, so it still fires if a wait
-  hangs, and restored when the last wait ends (unless changed with `SET_IDLE_TIMEOUT` meanwhile), with
-  a fresh idle window if the state is `Ready`. Otherwise its `TURN_OFF_HEATERS` would abort a long
-  heat-up. With `wait_timeout = 0` it is not raised: idle_timeout is then the only limit.
+  firing; these waits release it. Each check of a running wait pushes `idle_timeout.timeout_timer`
+  to now + `idle_timeout` while the state is `Ready`, so it fires at the earliest one window after the
+  wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
+  written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
+  could leave it raised). Skipped when `wait_timeout = 0` (idle_timeout is then the only limit) and
+  when idle_timeout is disabled (`idle_timeout <= 0`).
   Waits are tracked as plain objects and removed by identity (overlapping waits must not be mixed up).
   *(PAUSE:)* not honoured inside the wait: Kalico's `virtual_sdcard.do_pause` returns at once while
   `cmd_from_sd` and pauses after the current macro, and `RESUME` before that fails with "SD busy".
