@@ -13,6 +13,11 @@ from .controller import Controller, Decision, Inputs
 from .settings import RUNTIME_TUNABLE, Settings, SettingsError, tuned, validate
 from .wait import WaitCondition, WaitOutcome
 
+try:
+    from greenlet import getcurrent as _getcurrent  # Kalico's reactor dependency
+except ImportError:  # the tests run without it and never use _SdDispatch
+    _getcurrent = None
+
 _REQUIRED = ("body_max", "max_fin_temp")
 
 
@@ -21,11 +26,10 @@ class _Wait:
     equality, so removing it from the running list removes this wait and
     never an overlapping one that looks the same."""
 
-    __slots__ = ("abort", "sd")
+    __slots__ = ("abort",)
 
     def __init__(self) -> None:
         self.abort: str | None = None
-        self.sd = False  # this wait is the running SD print line
 
 
 class _SdDispatch:
@@ -43,21 +47,15 @@ class _SdDispatch:
         self.greenlet = None
 
     def run_script(self, script):
-        import greenlet  # Kalico's reactor dependency; kept out of the tests' imports
-
         prev = self.greenlet
-        self.greenlet = greenlet.getcurrent()
+        self.greenlet = _getcurrent()
         try:
             return self._gcode.run_script(script)
         finally:
             self.greenlet = prev
 
     def is_current(self) -> bool:
-        if self.greenlet is None:
-            return False
-        import greenlet
-
-        return self.greenlet is greenlet.getcurrent()
+        return self.greenlet is not None and self.greenlet is _getcurrent()
 
     def __getattr__(self, name):
         return getattr(self._gcode, name)
@@ -105,10 +103,14 @@ class ChamberHeater:
             help_text = gcode.get_command_help().get("TURN_OFF_HEATERS")
 
             def turn_off_heaters(gcmd, _prev=prev):
-                _prev(gcmd)
-                self._abort_waits("heaters turned off")
-                self._goal = 0.0  # _prev already turned off a heater-mode chamber
-                self._reset_controller()
+                try:
+                    _prev(gcmd)
+                finally:
+                    # Also when _prev raises (a heater is being PID
+                    # calibrated): a cancel macro must still end the waits.
+                    self._abort_waits("heaters turned off")
+                    self._goal = 0.0  # _prev already turned off a heater-mode chamber
+                    self._reset_controller()
 
             gcode.register_command("TURN_OFF_HEATERS", turn_off_heaters, desc=help_text)
         gcode.register_command(
@@ -163,10 +165,17 @@ class ChamberHeater:
             raise self._config_error(f"chamber_heater: {e}")
         self.controller = Controller(self._settings)
         vsd = self.printer.lookup_object("virtual_sdcard", None)
-        if vsd is not None and hasattr(vsd, "gcode"):
+        if vsd is None:
+            return
+        if hasattr(vsd, "gcode") and _getcurrent is not None:
             if not isinstance(vsd.gcode, _SdDispatch):
                 vsd.gcode = _SdDispatch(vsd.gcode)
             self._sd_dispatch = vsd.gcode
+        else:
+            logging.warning(
+                "chamber_heater: cannot hook [virtual_sdcard] (unknown layout);"
+                " SD print waits will not hold idle_timeout or abort on PAUSE"
+            )
 
     def _handle_ready(self):
         self._timer = self.reactor.register_timer(self._cycle, self.reactor.NOW)
@@ -180,6 +189,22 @@ class ChamberHeater:
         self._abort_waits("print cancelled", replace=True)
         self._set_goal(0.0)
         self._reset_controller()
+
+    def _is_sd_line(self) -> bool:
+        """True while the running command belongs to the SD print line."""
+        sd = self._sd_dispatch
+        return sd is not None and sd.is_current()
+
+    def _check_sd_not_cancelled(self, gcmd, name: str) -> None:
+        """The SD line that was running when the print got cancelled goes on
+        until it ends (only a G-code error stops it). If it sets a goal or
+        waits after the cancel (a cancel during an earlier lock-free step of
+        PRINT_START), stop it here instead of heating again."""
+        if not self._is_sd_line():
+            return
+        stats = self.printer.lookup_object("print_stats", None)
+        if getattr(stats, "state", None) == "cancelled":
+            raise gcmd.error("%s: print cancelled" % name)
 
     def _kick(self):
         if self._timer is not None:
@@ -253,12 +278,17 @@ class ChamberHeater:
     # -- G-code ------------------------------------------------------------
 
     def cmd_M141(self, gcmd):
-        self._set_goal(gcmd.get_float("S", minval=0.0))
+        target = gcmd.get_float("S", minval=0.0)
+        if target > 0:
+            self._check_sd_not_cancelled(gcmd, "M141")
+        self._set_goal(target)
         self.controller.clear_pause()
         self._kick()
 
     def cmd_M191(self, gcmd):
         target = gcmd.get_float("S", minval=0.0)
+        if target > 0:
+            self._check_sd_not_cancelled(gcmd, "M191")
         self._set_goal(target)
         self.controller.clear_pause()
         self._kick()
@@ -289,9 +319,10 @@ class ChamberHeater:
     # idle_timeout's timer back on every check instead of changing its value,
     # so the value macros and SET_IDLE_TIMEOUT see stays the configured one,
     # and the printer gets one normal idle window after the wait ends. The
-    # wait's own timeout bounds this (wait_timeout 0: the print waits until it
-    # is cancelled, as configured). Console waits and streamed prints keep
-    # idle_timeout as their safety limit: nobody may be watching the heaters.
+    # wait's own timeout bounds this, so with wait_timeout 0 the wait does not
+    # hold idle_timeout (otherwise nothing would ever turn the heaters off).
+    # Console waits and streamed prints keep idle_timeout as their safety
+    # limit: nobody may be watching the heaters.
     # The push is at least _IDLE_HOLD_MIN seconds so an idle_timeout shorter
     # than the check interval (wait_while checks once a second) cannot fire
     # between two checks.
@@ -309,7 +340,7 @@ class ChamberHeater:
 
     _PAUSED = "print paused"
 
-    def _clear_pause(self, pause) -> None:
+    def _clear_pause(self, gcmd, pause) -> None:
         """Drop a pause left from an SD wait that is about to end the print
         with an error, whatever the abort reason (a cancel can overwrite
         "print paused", and a PAUSE can follow another abort). Otherwise a
@@ -323,7 +354,7 @@ class ChamberHeater:
         if hasattr(pause, "sd_paused"):
             pause.sd_paused = False
         try:
-            self.gcode.run_script_from_command("CLEAR_PAUSE")
+            gcmd.run_script("CLEAR_PAUSE")
         except Exception:
             # Keep the wait's own error as the one raised.
             logging.exception("chamber_heater: CLEAR_PAUSE failed")
@@ -332,6 +363,7 @@ class ChamberHeater:
         """Block the command (not the G-code lock) until the chamber is warm."""
         if self.printer.get_start_args().get("debugoutput") is not None:
             return
+        self._check_sd_not_cancelled(gcmd, name)
         settings = self.controller.settings
         cond = WaitCondition(
             self.reactor.monotonic(),
@@ -347,9 +379,7 @@ class ChamberHeater:
         # is_cmd_from_sd() stays true while the SD line sits in any lock-free
         # wait, so it cannot tell the SD line from a console command typed
         # meanwhile. The greenlet can, see _SdDispatch.
-        sd = self._sd_dispatch
-        wait.sd = sd is not None and sd.is_current()
-        sd_print = wait.sd
+        sd_print = self._is_sd_line()
         # A PAUSE during the wait runs its macro (park, SAVE_GCODE_STATE) right
         # away, but Kalico pauses an SD print only after the current line, and
         # RESUME fails with "SD busy" until then. The rest of the calling macro
@@ -359,7 +389,18 @@ class ChamberHeater:
         # Streamed prints pause on the host side, after the macro, as usual.
         pause = self.printer.lookup_object("pause_resume", None) if sd_print else None
         paused = {"value": bool(getattr(pause, "is_paused", False))}
-        idle = self.printer.lookup_object("idle_timeout", None) if sd_print else None
+        if paused["value"] and getattr(pause, "sd_paused", False):
+            # A PAUSE that came during an earlier lock-free step of this line
+            # (sd_paused: it targets this SD print, which pauses only after
+            # the line). CANCEL_PRINT and CLEAR_PAUSE reset is_paused, so this
+            # is not a leftover from an earlier print.
+            wait.abort = self._PAUSED
+        # wait_timeout 0 has no limit of its own, so idle_timeout stays the limit.
+        idle = (
+            self.printer.lookup_object("idle_timeout", None)
+            if sd_print and settings.wait_timeout > 0
+            else None
+        )
 
         def check(eventtime):
             self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
@@ -389,7 +430,7 @@ class ChamberHeater:
         # print_stats keeps state "cancelled").
         if wait.abort is not None:
             if sd_print:
-                self._clear_pause(pause)
+                self._clear_pause(gcmd, pause)
             raise gcmd.error("%s: %s, wait aborted" % (name, wait.abort))
         if outcome["value"] is WaitOutcome.OFF:
             # Goal set to 0 on purpose (M141 S0) while the print goes on: end

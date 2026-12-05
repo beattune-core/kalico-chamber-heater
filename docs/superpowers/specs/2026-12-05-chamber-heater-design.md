@@ -238,8 +238,8 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   to now + max(`idle_timeout`, 2 s) while the state is `Ready` (the floor covers checks 1 s apart), so it fires at the earliest one window after the
   wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
   written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
-  could leave it raised). Also done with `wait_timeout = 0` (the print then waits until cancelled,
-  as configured). Console waits and streamed prints are not held: idle_timeout stays their safety
+  could leave it raised). Not done with `wait_timeout = 0`: the wait has no limit of its own then,
+  and holding idle_timeout would leave the heaters on without any limit. Console waits and streamed prints are not held: idle_timeout stays their safety
   limit, since nobody may be watching the heaters. Skipped when idle_timeout is disabled
   (`idle_timeout <= 0`).
   Waits are tracked as plain objects and removed by identity (overlapping waits must not be mixed up).
@@ -249,17 +249,27 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   `PRINT_START` run would print from the park position and a later `RESUME` would restore stale
   state. So in an SD print a change of `pause_resume.is_paused` to true during the wait (checked as a
   transition each second, so a RESUME then PAUSE inside the wait counts) aborts it (`print paused`).
+  A PAUSE that came during an earlier lock-free step of the same SD line (`is_paused` and
+  `sd_paused` both set when the wait starts; `CANCEL_PRINT`/`CLEAR_PAUSE` reset `is_paused`, so this
+  is no leftover) aborts it at once.
   Any aborted SD wait ends the print, so whatever the abort reason (a cancel can overwrite
   `print paused`, and a PAUSE can follow another abort), if a pause is set the wait resets
   `sd_paused` and then runs `CLEAR_PAUSE` (otherwise the pause would stay set for the next print
   and a later `CANCEL_PRINT` would act on the ended file). A failing `CLEAR_PAUSE` is logged, so
-  the wait's own error is still the one raised. Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
+  the wait's own error is still the one raised. `CLEAR_PAUSE` runs through the wait's `gcmd.run_script`.
+  *(cancel before the wait:)* a cancel during an earlier lock-free step leaves no wait to abort, and the
+  SD line goes on. So in the SD line, with `print_stats.state == "cancelled"`, `M141`/`M191` with a goal
+  above 0 and any wait raise `<cmd>: print cancelled` before setting the goal.
+  *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal in a `finally`, also when the
+  base command raises (a heater in PID calibration).
+  If `virtual_sdcard` is configured but cannot be wrapped, the module logs a warning (SD waits then act
+  as console waits). Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
   `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.
-  `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a pause
-  left on then waits until cancelled. A goal the cap can't reach ends in the timeout.
+  `wait_timeout = 0` means no timeout by the user's explicit choice; `[idle_timeout]` then stays the
+  limit, also in an SD print (the README warns that a heat-up longer than it aborts). A goal the cap can't reach ends in the timeout.
 - `CHAMBER_HEATER_STATUS`: one-line summary (state, goal, chamber, fin target/temp, P and I terms, cap).
 - `SET_CHAMBER_HEATER KP= KI= BIAS= …`: runtime tuning, not persisted (the user edits the config after).
 - `CHAMBER_HEATER_PAUSE` / `CHAMBER_HEATER_RESUME`: see Manual pause.
