@@ -48,6 +48,7 @@ class Controller:
     def set_settings(self, s: Settings) -> None:
         self.settings = s
         self.watchdog.settings = s
+        self._integral = min(max(self._integral, -max(s.bias, 0.0)), s.integral_max)
 
     def clear_pause(self) -> None:
         self._paused = False

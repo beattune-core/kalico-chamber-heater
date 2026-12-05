@@ -151,6 +151,9 @@ class ChamberHeater:
                     "invalid fin temperature reading"
                 )
             fin_power = self.fin.get_status(eventtime)["power"]
+            max_power = self.fin.get_max_power()
+            if max_power > 0:
+                fin_power /= max_power  # fraction of the heater's max_power
             inp = Inputs(
                 eventtime,
                 self._current_goal(),
@@ -203,21 +206,24 @@ class ChamberHeater:
 
         self._waiting = True
         try:
-            gcmd.wait_while(check)
+            gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
             self._waiting = False
         if outcome["value"] is WaitOutcome.TIMEOUT:
             raise gcmd.error(
                 "M191: chamber did not reach %.1f °C within %.0f min"
-                % (target, settings.wait_timeout)
+                % (self._current_goal(), settings.wait_timeout)
             )
 
     def cmd_SET_CHAMBER_HEATER(self, gcmd):
         changes = {}
-        for name in RUNTIME_TUNABLE:
-            value = gcmd.get_float(name.upper(), None)
-            if value is not None:
-                changes[name] = value
+        for key, raw in gcmd.get_command_parameters().items():
+            name = key.lower()
+            try:
+                value = float(raw)
+            except ValueError:
+                raise gcmd.error(f"{name} must be a number, got '{raw}'")
+            changes[name] = value
         if changes:
             try:
                 new = tuned(self.controller.settings, self.fin.max_temp, **changes)
@@ -235,7 +241,7 @@ class ChamberHeater:
         chamber = self._chamber_temp(self.reactor.monotonic())
         fin_temp = self.fin.get_temp(self.reactor.monotonic())[0]
         gcmd.respond_info(
-            "%s goal=%.1f chamber=%s fin=%.1f/%.1f p_term=%.2f integral=%.2f cap=%.1f"
+            "%s goal=%.1f chamber=%s fin_target=%.1f fin_temp=%.1f p_term=%.2f integral=%.2f cap=%.1f"
             % (
                 st["state"],
                 st["goal"],

@@ -198,3 +198,21 @@ def test_set_settings_applies_to_watchdog(make_settings):
     controller.set_settings(make_settings(watchdog_margin=15))
     assert controller.settings.watchdog_margin == 15
     assert controller.watchdog.settings.watchdog_margin == 15
+
+
+@pytest.mark.parametrize(
+    "chamber, lowered, bound",
+    [
+        (64, {"integral_max": 0.01}, 0.01),
+        (66, {"bias": 0.01, "min_fin_delta": -100}, -0.01),
+    ],
+    ids=["integral_max", "bias"],
+)
+def test_set_settings_reclamps_integral(make_settings, chamber, lowered, bound):
+    s = make_settings(min_fin_delta=-100)
+    controller = Controller(s)
+    before = run_cycles(controller, 2000, chamber_temp=chamber).integral
+    assert abs(before) > abs(bound)
+    controller.set_settings(make_settings(**{**{"min_fin_delta": -100}, **lowered}))
+    # immediately, before any further update() could clamp it
+    assert abs(controller._integral) <= abs(bound) + 1e-9
