@@ -40,19 +40,27 @@ class _SdDispatch:
     keeps that greenlet while it waits without the G-code lock. So a wait in
     this greenlet belongs to the SD line, and a console command typed while
     the SD line sits in any lock-free wait (this module's, manual_probe's,
-    ...) runs in a different one."""
+    ...) runs in a different one.
 
-    def __init__(self, gcode) -> None:
+    It also notes whether pause_resume was paused when the line started. An
+    SD line only starts while the print is not paused, so a pause set then is
+    a leftover (SDCARD_RESET_FILE or SDCARD_PRINT_FILE during a pause leave
+    is_paused and sd_paused set), not a PAUSE of this print."""
+
+    def __init__(self, gcode, pause=None) -> None:
         self._gcode = gcode
+        self._pause = pause
         self.greenlet = None
+        self.paused_at_start = False
 
     def run_script(self, script):
-        prev = self.greenlet
+        prev = self.greenlet, self.paused_at_start
         self.greenlet = _getcurrent()
+        self.paused_at_start = bool(getattr(self._pause, "is_paused", False))
         try:
             return self._gcode.run_script(script)
         finally:
-            self.greenlet = prev
+            self.greenlet, self.paused_at_start = prev
 
     def is_current(self) -> bool:
         return self.greenlet is not None and self.greenlet is _getcurrent()
@@ -169,7 +177,8 @@ class ChamberHeater:
             return
         if hasattr(vsd, "gcode") and _getcurrent is not None:
             if not isinstance(vsd.gcode, _SdDispatch):
-                vsd.gcode = _SdDispatch(vsd.gcode)
+                pause = self.printer.lookup_object("pause_resume", None)
+                vsd.gcode = _SdDispatch(vsd.gcode, pause)
             self._sd_dispatch = vsd.gcode
         else:
             logging.warning(
@@ -288,7 +297,7 @@ class ChamberHeater:
     def cmd_M191(self, gcmd):
         target = gcmd.get_float("S", minval=0.0)
         if target > 0:
-            self._check_sd_not_cancelled(gcmd, "M191")
+            self._check_sd_not_cancelled(gcmd, "M191")  # before setting the goal
         self._set_goal(target)
         self.controller.clear_pause()
         self._kick()
@@ -298,6 +307,8 @@ class ChamberHeater:
 
     def cmd_CHAMBER_HEATER_WAIT(self, gcmd):
         minimum = gcmd.get_float("MINIMUM", above=0.0)
+        # A cancel clears the goal, so check it before the goal check.
+        self._check_sd_not_cancelled(gcmd, "CHAMBER_HEATER_WAIT")
         if self._current_goal() <= 0:
             raise gcmd.error(
                 "CHAMBER_HEATER_WAIT: no chamber goal set (use M141 first)"
@@ -363,7 +374,6 @@ class ChamberHeater:
         """Block the command (not the G-code lock) until the chamber is warm."""
         if self.printer.get_start_args().get("debugoutput") is not None:
             return
-        self._check_sd_not_cancelled(gcmd, name)
         settings = self.controller.settings
         cond = WaitCondition(
             self.reactor.monotonic(),
@@ -389,11 +399,10 @@ class ChamberHeater:
         # Streamed prints pause on the host side, after the macro, as usual.
         pause = self.printer.lookup_object("pause_resume", None) if sd_print else None
         paused = {"value": bool(getattr(pause, "is_paused", False))}
-        if paused["value"] and getattr(pause, "sd_paused", False):
+        if paused["value"] and not self._sd_dispatch.paused_at_start:
             # A PAUSE that came during an earlier lock-free step of this line
-            # (sd_paused: it targets this SD print, which pauses only after
-            # the line). CANCEL_PRINT and CLEAR_PAUSE reset is_paused, so this
-            # is not a leftover from an earlier print.
+            # (the print pauses only after the line). A pause already set when
+            # the line started is a leftover, see _SdDispatch.
             wait.abort = self._PAUSED
         # wait_timeout 0 has no limit of its own, so idle_timeout stays the limit.
         idle = (

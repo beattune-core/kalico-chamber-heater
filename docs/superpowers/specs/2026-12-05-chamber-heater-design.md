@@ -249,9 +249,14 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   `PRINT_START` run would print from the park position and a later `RESUME` would restore stale
   state. So in an SD print a change of `pause_resume.is_paused` to true during the wait (checked as a
   transition each second, so a RESUME then PAUSE inside the wait counts) aborts it (`print paused`).
-  A PAUSE that came during an earlier lock-free step of the same SD line (`is_paused` and
-  `sd_paused` both set when the wait starts; `CANCEL_PRINT`/`CLEAR_PAUSE` reset `is_paused`, so this
-  is no leftover) aborts it at once.
+  A PAUSE that came during an earlier lock-free step of the same SD line (`is_paused` set when the
+  wait starts but not when the SD line started) aborts it at once. The wrapper notes `is_paused` at
+  each SD line start: a line only starts while the print runs, so a pause set then is a leftover
+  (`SDCARD_RESET_FILE` or `SDCARD_PRINT_FILE` during a pause leave `is_paused`/`sd_paused` set) and
+  is ignored.
+  The PAUSE macro's own side effects (Mainsail's PAUSE sets its client `idle_timeout` and stores the
+  value for RESUME/CANCEL_PRINT to restore) are undone only if `on_error_gcode` runs the cancel macro
+  (mainsail.cfg's `on_error_gcode: CANCEL_PRINT` does); the module does not know them.
   Any aborted SD wait ends the print, so whatever the abort reason (a cancel can overwrite
   `print paused`, and a PAUSE can follow another abort), if a pause is set the wait resets
   `sd_paused` and then runs `CLEAR_PAUSE` (otherwise the pause would stay set for the next print
@@ -259,7 +264,8 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   the wait's own error is still the one raised. `CLEAR_PAUSE` runs through the wait's `gcmd.run_script`.
   *(cancel before the wait:)* a cancel during an earlier lock-free step leaves no wait to abort, and the
   SD line goes on. So in the SD line, with `print_stats.state == "cancelled"`, `M141`/`M191` with a goal
-  above 0 and any wait raise `<cmd>: print cancelled` before setting the goal.
+  above 0 and `CHAMBER_HEATER_WAIT` raise `<cmd>: print cancelled` before setting or checking the goal
+  (a cancel clears the goal, so `CHAMBER_HEATER_WAIT` checks before its "no chamber goal" check).
   *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal in a `finally`, also when the
   base command raises (a heater in PID calibration).
   If `virtual_sdcard` is configured but cannot be wrapped, the module logs a warning (SD waits then act
