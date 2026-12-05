@@ -216,7 +216,8 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   `action:cancel` for streamed prints) never fires the interrupt token. The wait is aborted by two
   explicit signals instead: (a) the module's `TURN_OFF_HEATERS` wrapper (every common cancel macro
   calls it, for SD and streamed prints; a hand-typed one also means "stop"), and (b) the
-  `print_stats:cancelled_printing` event (sent only by `do_cancel`, never on a normal print end).
+  `print_stats:cancelled_printing` event (sent only by `do_cancel`, never on a normal print end),
+  which also sets the goal to 0 like `TURN_OFF_HEATERS`, for cancel macros that skip it.
   Each running wait holds its own abort reason (`_waits` list), so overlapping waits are handled. After
   re-taking the lock (so the cancel macro has finished) an aborted wait raises
   `<cmd>: <reason>, wait aborted` (neutral wording: the wait may come from the console). The raise is required: the wait runs inside the
@@ -230,16 +231,24 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup and advises against `CANCEL_PRINT` there (it would turn real errors into `cancelled`). After a cancel it also
   makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
-  firing; these waits release it. Each check of a running wait pushes `idle_timeout.timeout_timer`
+  firing; these waits release it. During an SD print (`virtual_sdcard.is_cmd_from_sd()` when the
+  wait starts) each check pushes `idle_timeout.timeout_timer`
   to now + max(`idle_timeout`, 2 s) while the state is `Ready` (the floor covers checks 1 s apart), so it fires at the earliest one window after the
   wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
   written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
-  could leave it raised). Skipped when `wait_timeout = 0` (idle_timeout is then the only limit) and
-  when idle_timeout is disabled (`idle_timeout <= 0`).
+  could leave it raised). Also done with `wait_timeout = 0` (the print then waits until cancelled,
+  as configured). Console waits and streamed prints are not held: idle_timeout stays their safety
+  limit, since nobody may be watching the heaters. Skipped when idle_timeout is disabled
+  (`idle_timeout <= 0`).
   Waits are tracked as plain objects and removed by identity (overlapping waits must not be mixed up).
-  *(PAUSE:)* not honoured inside the wait: Kalico's `virtual_sdcard.do_pause` returns at once while
-  `cmd_from_sd` and pauses after the current macro, and `RESUME` before that fails with "SD busy".
-  Turning the pause into an abort would cancel the print, so the wait only prints a note once.
+  *(PAUSE:)* cannot be honoured inside the wait: Kalico's `virtual_sdcard.do_pause` returns at once
+  while `cmd_from_sd` and pauses after the current macro, and `RESUME` before that fails with
+  "SD busy". The pause macro has already parked and saved state, so letting the rest of
+  `PRINT_START` run would print from the park position and a later `RESUME` would restore stale
+  state. So a `pause_resume.is_paused` change during the wait aborts it (`print paused`). In an SD
+  print the error ends the print, so the wait runs `CLEAR_PAUSE` first (otherwise the pause would
+  stay set for the next print). Streamed and console waits leave the pause to the host or user.
+  `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.

@@ -66,7 +66,7 @@ Section `[chamber_heater]`. All values are numbers except the two object names. 
 | `min_fin_delta` | 2.0 | If the computed fin target is below chamber + this, the target is set to 0 (no point heating fins that cannot warm the air). |
 | `ratio` | 1.0 | Thermal-switch model factor, > 0. See the cap formula and Safety. |
 | `wait_tolerance` | 1.0 | `M191` releases when chamber >= goal - this, deg C. |
-| `wait_timeout` | 60 | `M191` timeout in minutes. 0 means no timeout. |
+| `wait_timeout` | 60 | `M191` timeout in minutes. 0 means no timeout (outside an SD print `[idle_timeout]` still applies, see Safety). |
 | `full_power` | 0.95 | Fin heater power (0 to 1] at or above which the watchdog counts "full power". It is a fraction of the fin heater's `max_power`, not of 1.0. |
 | `watchdog_gain` | 2.0 | At full power the fins must rise this many deg C ... |
 | `watchdog_time` | 300 | ... within this many seconds, or Klipper shuts down. |
@@ -96,7 +96,7 @@ The integral gathers `ki * e * dt` only inside `integral_band`, and not while th
 | `CHAMBER_HEATER_PAUSE` | none | Fin target to 0, integral frozen, watchdog disarmed. Stays paused until resumed. |
 | `CHAMBER_HEATER_RESUME` | none | Back to normal control; the watchdog re-arms from the current fin temperature. |
 
-`TURN_OFF_HEATERS` is extended: after the normal behaviour the module goal is set to 0 and any pause is cleared.
+`TURN_OFF_HEATERS` is extended: after the normal behaviour the module goal is set to 0 and any pause is cleared. Cancelling an SD print does the same, even when the cancel macro does not call `TURN_OFF_HEATERS`.
 
 A new goal via `M141`/`M191` also clears a pause, so a print never starts silently paused. The `M191` timeout keeps counting while paused.
 
@@ -156,7 +156,9 @@ gcode:
 - **The module owns the fin heater while the goal is above 0.** Any fin target you set by hand is overwritten on the next cycle. Set the goal to 0 (`M141 S0`) to drive the fin heater yourself; while the goal is 0 the module does not touch it. During a running `M191`/`CHAMBER_HEATER_WAIT` this ends the wait and the print continues.
 - **Before `PID_CALIBRATE` on the fin heater**, set the chamber goal to 0 (`M141 S0`). The module owns the fin heater while the goal is above 0 and would overwrite the calibration target.
 - **Door open.** Opening the door lets fans pull room air through the fins and the fin temperature drops quickly while the controller is at full power. Run `CHAMBER_HEATER_PAUSE` before opening it and `CHAMBER_HEATER_RESUME` after closing it. There is no automatic door detection. If you forget, the watchdog shuts Klipper down after about `watchdog_time` seconds.
-- **`wait_timeout: 0` waits forever.** With no timeout, an `M191` that is waiting while the heater is paused (or the goal is unreachable) waits until you cancel the print or `[idle_timeout]` turns the heaters off.
+- **`wait_timeout: 0` waits forever.** With no timeout, an `M191` in an SD print that is waiting while the heater is paused (or the goal is unreachable) waits until you cancel the print.
+- **`[idle_timeout]` during a wait.** During an SD print the wait keeps `[idle_timeout]` from firing, so only `wait_timeout` limits a long heat-up. A wait typed in the console or sent by a streamed print keeps `[idle_timeout]` as its safety limit, because nobody may be watching the heaters. If the chamber needs longer than the idle `timeout`, the heaters turn off and the wait aborts with `heaters turned off, wait aborted`.
+- **`PAUSE` during a wait ends the print.** Kalico cannot pause an SD print in the middle of a macro. The pause macro parks the head at once, but the print only pauses after `PRINT_START` finishes, and `RESUME` fails until then. So a `PAUSE` during the wait aborts it with `M191: print paused, wait aborted`. An SD print then ends with an error, and the pause is cleared. To keep the print going, run `CHAMBER_HEATER_PAUSE` instead: it pauses only the chamber heater, and the wait keeps going.
 - **A custom `on_error_gcode` runs again after a cancel during a wait.** The wait has to raise a G-code error to stop the rest of `PRINT_START` (Kalico has no other way to stop a running macro), and during an SD print `virtual_sdcard` answers any error with `on_error_gcode`. The default (`TURN_OFF_HEATERS`) is harmless. If yours parks the head or does other cleanup, skip that part when the print was already cancelled, but keep `TURN_OFF_HEATERS` outside the check. Don't call `CANCEL_PRINT` from `on_error_gcode`: on a real error (an `M191` timeout, for example) the state is still `printing`, so it would mark the print `cancelled` and the error message would be lost from the print history.
   ```ini
   [virtual_sdcard]
