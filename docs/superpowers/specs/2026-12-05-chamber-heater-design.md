@@ -229,10 +229,15 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
   to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
-  firing; these waits release it. While any wait runs, `idle_timeout.idle_timeout` is raised to one
-  year and restored when the last wait ends (unless changed with `SET_IDLE_TIMEOUT` meanwhile), with a
-  fresh idle window if the state is `Ready`. Otherwise its `TURN_OFF_HEATERS` would abort a long
-  heat-up.
+  firing; these waits release it. While any wait runs, `idle_timeout.idle_timeout` is raised to
+  (time since the first wait started) + `wait_timeout` + the saved value, so it still fires if a wait
+  hangs, and restored when the last wait ends (unless changed with `SET_IDLE_TIMEOUT` meanwhile), with
+  a fresh idle window if the state is `Ready`. Otherwise its `TURN_OFF_HEATERS` would abort a long
+  heat-up. With `wait_timeout = 0` it is not raised: idle_timeout is then the only limit.
+  Waits are tracked as plain objects and removed by identity (overlapping waits must not be mixed up).
+  *(PAUSE:)* not honoured inside the wait: Kalico's `virtual_sdcard.do_pause` returns at once while
+  `cmd_from_sd` and pauses after the current macro, and `RESUME` before that fails with "SD busy".
+  Turning the pause into an abort would cancel the print, so the wait only prints a note once.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.

@@ -16,6 +16,17 @@ from .wait import WaitCondition, WaitOutcome
 _REQUIRED = ("body_max", "max_fin_temp")
 
 
+class _Wait:
+    """One running M191 / CHAMBER_HEATER_WAIT. A plain object without value
+    equality, so removing it from the running list removes this wait and
+    never an overlapping one that looks the same."""
+
+    __slots__ = ("abort",)
+
+    def __init__(self) -> None:
+        self.abort: str | None = None
+
+
 class ChamberHeater:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -46,8 +57,12 @@ class ChamberHeater:
         self._goal = 0.0
         # One entry per running M191 / CHAMBER_HEATER_WAIT (a console wait can
         # overlap a macro wait); each holds that wait's abort reason.
-        self._waits: list[dict] = []
+        self._waits: list[_Wait] = []
+        # idle_timeout value before the waits raised it, the value they set,
+        # and when the first of them started.
         self._idle_saved: float | None = None
+        self._idle_set: float | None = None
+        self._idle_since = 0.0
         self._shutdown = False
         self._timer = None
         self._last: Decision | None = None
@@ -218,36 +233,51 @@ class ChamberHeater:
         usually runs TURN_OFF_HEATERS before the SD cancel, so the cancel
         reason replaces the heaters-off one."""
         for wait in self._waits:
-            if replace or wait["abort"] is None:
-                wait["abort"] = reason
+            if replace or wait.abort is None:
+                wait.abort = reason
 
     # Kalico's heater waits hold the G-code lock, which keeps idle_timeout from
     # firing. These waits release it (so pause and cancel work), so without
     # this idle_timeout would run its gcode (TURN_OFF_HEATERS) during a long
-    # chamber heat-up and abort the print.
-    _IDLE_SUSPENDED = 365 * 24 * 3600.0
+    # chamber heat-up and abort the print. The extension is bounded by the
+    # wait timeout, so idle_timeout still turns the heaters off eventually.
 
-    def _suspend_idle_timeout(self) -> None:
+    def _extend_idle_timeout(self, wait_s: float) -> None:
+        """Let idle_timeout fire no earlier than this wait's timeout plus the
+        usual idle window. With no wait timeout it is left alone: it is then
+        the only limit on a wait that never ends (unreachable goal, manual
+        pause, nobody watching)."""
+        if wait_s <= 0:
+            return
         idle = self.printer.lookup_object("idle_timeout", None)
         if idle is None or not hasattr(idle, "idle_timeout"):
-            self._idle_saved = None
             return
-        self._idle_saved = idle.idle_timeout
-        idle.idle_timeout = self._IDLE_SUSPENDED
+        now = self.reactor.monotonic()
+        if self._idle_saved is None:
+            self._idle_saved = idle.idle_timeout
+            self._idle_set = None
+            self._idle_since = now
+        elif idle.idle_timeout != self._idle_set:
+            return  # changed with SET_IDLE_TIMEOUT during a wait: keep it
+        # idle_timeout counts from the last toolhead move, which is no later
+        # than the first wait's start.
+        value = (now - self._idle_since) + wait_s + self._idle_saved
+        if self._idle_set is not None:
+            value = max(value, self._idle_set)
+        idle.idle_timeout = self._idle_set = value
 
-    def _resume_idle_timeout(self) -> None:
-        idle = self.printer.lookup_object("idle_timeout", None)
+    def _restore_idle_timeout(self) -> None:
         saved, self._idle_saved = self._idle_saved, None
+        idle = self.printer.lookup_object("idle_timeout", None)
         if idle is None or saved is None:
             return
-        if idle.idle_timeout != self._IDLE_SUSPENDED:
+        if idle.idle_timeout != self._idle_set:
             return  # changed with SET_IDLE_TIMEOUT during the wait: keep it
         idle.idle_timeout = saved
         # Fresh idle window from now, like SET_IDLE_TIMEOUT does.
-        if getattr(idle, "state", None) == "Ready":
-            self.reactor.update_timer(
-                idle.timeout_timer, self.reactor.monotonic() + saved
-            )
+        timer = getattr(idle, "timeout_timer", None)
+        if timer is not None and getattr(idle, "state", None) == "Ready":
+            self.reactor.update_timer(timer, self.reactor.monotonic() + saved)
 
     def _wait(self, gcmd, name: str, minimum: float | None) -> None:
         """Block the command (not the G-code lock) until the chamber is warm."""
@@ -264,33 +294,44 @@ class ChamberHeater:
         # Set by _abort_waits (TURN_OFF_HEATERS, SD print cancel). Kalico's
         # print cancel never fires the wait interrupt token, so these explicit
         # signals are how a cancel reaches the wait.
-        wait = {"abort": None}
+        wait = _Wait()
+        # Kalico pauses an SD print only between file lines, so a PAUSE during
+        # the wait takes effect after the calling macro. Say so once.
+        pause = self.printer.lookup_object("pause_resume", None)
+        paused = {"seen": bool(getattr(pause, "is_paused", False))}
 
         def check(eventtime):
             self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
-            if wait["abort"] is not None:
+            if wait.abort is not None:
                 return False
+            if not paused["seen"] and getattr(pause, "is_paused", False):
+                paused["seen"] = True
+                self.gcode.respond_info(
+                    "%s: print paused during the wait. Kalico pauses only after "
+                    "the current macro, so the rest of it (e.g. PRINT_START) "
+                    "still runs once the chamber is warm. Cancel the print to "
+                    "stop it." % name
+                )
             outcome["value"] = cond.check(
                 eventtime, self._current_goal(), self._chamber_temp(eventtime)
             )
             return outcome["value"] is WaitOutcome.WAITING
 
-        if not self._waits:
-            self._suspend_idle_timeout()
+        self._extend_idle_timeout(settings.wait_timeout * 60.0)
         self._waits.append(wait)
         try:
             gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
-            self._waits.remove(wait)
+            self._waits.remove(wait)  # by identity, see _Wait
             if not self._waits:
-                self._resume_idle_timeout()
+                self._restore_idle_timeout()
         # The G-code lock is held again here, so a cancel macro that ran during
         # the wait has finished. The rest of the calling macro (PRINT_START) is
         # still queued, and only a G-code error stops it. During an SD print
         # that error also runs the [virtual_sdcard] on_error_gcode.
-        if wait["abort"] is not None:
+        if wait.abort is not None:
             raise gcmd.error(
-                "%s: %s, skipping the rest of the macro" % (name, wait["abort"])
+                "%s: %s, skipping the rest of the macro" % (name, wait.abort)
             )
         if outcome["value"] is WaitOutcome.OFF:
             # Goal set to 0 on purpose (M141 S0) while the print goes on: end
