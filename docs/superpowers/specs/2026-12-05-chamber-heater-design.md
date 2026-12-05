@@ -50,7 +50,7 @@ honserus-specific is hard-coded.
 - Kalico loads plugins from `klippy/plugins/` via `pkgutil.iter_modules`, so a package directory works.
   A plugin name that also exists in `klippy/extras` is an error; `chamber_heater` is free.
 - Kalico has no native `M141`/`M191`. Waits should use `gcmd.wait_while(check)` like `TEMPERATURE_WAIT`
-  in `klippy/extras/heaters.py`, so print cancel interrupts them.
+  in `klippy/extras/heaters.py`. Print cancel does NOT fire the interrupt token; see the M191 fix note below.
 - **`verify_heater` is nearly blind to a moving target.** In `klippy/extras/verify_heater.py`, while the
   fins are more than `hysteresis` below target, any target change re-enters "approaching" mode
   (only +`heating_gain` °C needed within `check_gain_time`, 900 s on honserus), and `last_target` only
@@ -207,16 +207,82 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
 
 - `M141 S<t>`: set goal (no wait). S0 → off. If the chamber sensor is a `heater_generic`, set its
   target (so Mainsail shows it and its `max_temp` applies); otherwise store the goal in the module.
-- `M191 S<t>`: set goal, then wait until Tc ≥ t − `wait_tolerance`. Uses `gcmd.wait_while`, so
-  cancel interrupts it; reports temperatures like M105 while waiting. On timeout raises a G-code error
+- `M191 S<t>`: set goal, then wait until Tc ≥ t − `wait_tolerance`. Uses `gcmd.wait_while` without
+  the G-code lock; reports temperatures like M105 while waiting. On timeout raises a G-code error
   (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
   *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
-  during the wait retargets it and a goal of 0 ends it. It keeps waiting through a manual pause.
+  during the wait retargets it. It keeps waiting through a manual pause.
+  *(Fix 2026-12-05, PR #1:)* Kalico's print cancel (`CANCEL_PRINT` → `virtual_sdcard.do_cancel`, or
+  `action:cancel` for streamed prints) never fires the interrupt token. The wait is aborted by two
+  explicit signals instead: (a) the module's `TURN_OFF_HEATERS` wrapper (every common cancel macro
+  calls it, for SD and streamed prints; a hand-typed one also means "stop"), and (b) the
+  `print_stats:cancelled_printing` event (sent only by `do_cancel`, never on a normal print end),
+  which also sets the goal to 0 like `TURN_OFF_HEATERS`, for cancel macros that skip it.
+  Each running wait holds its own abort reason (`_waits` list), so overlapping waits are handled. After
+  re-taking the lock (so the cancel macro has finished) an aborted wait raises
+  `<cmd>: <reason>, wait aborted` (neutral wording: the wait may come from the console). The raise is required: the wait runs inside the
+  calling macro (`PRINT_START`), whose remaining commands are already queued, and only a G-code error
+  stops them. During an SD print any G-code error also runs the `[virtual_sdcard]` `on_error_gcode`.
+  A goal of 0 without an abort signal (`M141 S0`, `M191 S0`, chamber target 0) ends the wait with an
+  info message and the macro continues. Not covered: a streamed print cancelled by a macro that never
+  calls `TURN_OFF_HEATERS`, and an `SDCARD_RESET_FILE`-only cancel (Kalico rejects it while the SD
+  work handler sits in the wait, `cmd_from_sd`). Must not regress to "return normally on cancel".
+  The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
+  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup as one option. mainsail.cfg's `on_error_gcode: CANCEL_PRINT` works too and the README says so: it undoes PAUSE macro side effects, at the cost of real errors ending as `cancelled`. After a cancel it also
+  makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
+  *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
+  firing; these waits release it. During an SD print (the wait runs in the reactor greenlet that runs
+  the current SD line: at connect the module wraps `virtual_sdcard.gcode` so `run_script` notes that
+  greenlet. `is_cmd_from_sd()` is not enough, as it stays set while the SD line sits in any lock-free
+  wait, also manual_probe's, and a console wait started then must not count as the SD line) each check pushes `idle_timeout.timeout_timer`
+  to now + max(`idle_timeout`, 2 s) while the state is `Ready` or `Printing` (the floor covers checks 1 s apart; holding `Printing` too keeps the switch to `Ready`, which re-arms for `idle_timeout`, from landing between two checks; `Idle` is left alone), so it fires at the earliest one window after the
+  wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
+  written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
+  could leave it raised). Not done with `wait_timeout = 0`: the wait has no limit of its own then,
+  and holding idle_timeout would leave the heaters on without any limit. Console waits and streamed prints are not held: idle_timeout stays their safety
+  limit, since nobody may be watching the heaters. Skipped when idle_timeout is disabled
+  (`idle_timeout <= 0`).
+  Waits are tracked as plain objects and removed by identity (overlapping waits must not be mixed up).
+  *(PAUSE:)* cannot be honoured inside the wait: Kalico's `virtual_sdcard.do_pause` returns at once
+  while `cmd_from_sd` and pauses after the current macro, and `RESUME` before that fails with
+  "SD busy". The pause macro has already parked and saved state, so letting the rest of
+  `PRINT_START` run would print from the park position and a later `RESUME` would restore stale
+  state. So in an SD print a change of `pause_resume.is_paused` to true during the wait (checked as a
+  transition each second, so a RESUME then PAUSE inside the wait counts) aborts it (`print paused`).
+  A PAUSE that came during an earlier lock-free step of the same SD line (`is_paused` set when the
+  wait starts but not when the SD line started) aborts it at once, without releasing the G-code lock (queued console commands must not run first). The wrapper notes `is_paused` at
+  each SD line start: a line only starts while the print runs, so a pause set then is a leftover
+  (`SDCARD_RESET_FILE` or `SDCARD_PRINT_FILE` during a pause leave `is_paused`/`sd_paused` set) and
+  is ignored. After `run_without_gcode_lock` returns (lock held again), the wait checks once more
+  for that transition: a PAUSE macro that held the lock when the last check passed (it yields
+  before `PAUSE_BASE` sets `is_paused`) is only visible then.
+  The print then ends as `error`, or as `cancelled` when `on_error_gcode` runs `CANCEL_PRINT`
+  (the wait still has `current_file` open, so `do_cancel` runs before `note_error`).
+  The PAUSE macro's own side effects (Mainsail's PAUSE sets its client `idle_timeout` and stores the
+  value for RESUME/CANCEL_PRINT to restore) are undone only if `on_error_gcode` runs the cancel macro
+  (mainsail.cfg's `on_error_gcode: CANCEL_PRINT` does); the module does not know them.
+  Any aborted SD wait ends the print, so whatever the abort reason (a cancel can overwrite
+  `print paused`, and a PAUSE can follow another abort), if a pause is set the wait resets
+  `sd_paused` and then runs `CLEAR_PAUSE` (otherwise the pause would stay set for the next print
+  and a later `CANCEL_PRINT` would act on the ended file). A failing `CLEAR_PAUSE` is logged, so
+  the wait's own error is still the one raised. `CLEAR_PAUSE` runs through the wait's `gcmd.run_script`.
+  *(cancel before the wait:)* a cancel during an earlier lock-free step leaves no wait to abort, and the
+  SD line goes on. So in the SD line, with `print_stats.state == "cancelled"`, `M141`/`M191` with a goal
+  above 0 and `CHAMBER_HEATER_WAIT` raise `<cmd>: print cancelled` before setting or checking the goal
+  (a cancel clears the goal, so `CHAMBER_HEATER_WAIT` checks before its "no chamber goal" check).
+  Streamed prints have no such marker (known gap, in the README): a later `M191` in the same macro
+  heats and waits again.
+  *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal through `_set_goal(0)` in a
+  `finally`, also when the base command raises (a heater in PID calibration; a heater-mode chamber
+  then still has its target). If clearing the goal raises too, that is logged, so the base command's error stays the one raised and the controller is still reset.
+  If `virtual_sdcard` is configured but cannot be wrapped (no `greenlet`, or no `gcode` attribute), the module logs a warning naming the cause (SD waits then act
+  as console waits). Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
+  `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.
-  `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a pause
-  left on then waits until cancelled. A goal the cap can't reach ends in the timeout.
+  `wait_timeout = 0` means no timeout by the user's explicit choice; `[idle_timeout]` then stays the
+  limit, also in an SD print (the README warns that a heat-up longer than it aborts). A goal the cap can't reach ends in the timeout.
 - `CHAMBER_HEATER_STATUS`: one-line summary (state, goal, chamber, fin target/temp, P and I terms, cap).
 - `SET_CHAMBER_HEATER KP= KI= BIAS= …`: runtime tuning, not persisted (the user edits the config after).
 - `CHAMBER_HEATER_PAUSE` / `CHAMBER_HEATER_RESUME`: see Manual pause.
