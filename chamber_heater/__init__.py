@@ -21,10 +21,11 @@ class _Wait:
     equality, so removing it from the running list removes this wait and
     never an overlapping one that looks the same."""
 
-    __slots__ = ("abort",)
+    __slots__ = ("abort", "sd")
 
     def __init__(self) -> None:
         self.abort: str | None = None
+        self.sd = False  # this wait is the running SD print line
 
 
 class ChamberHeater:
@@ -284,22 +285,33 @@ class ChamberHeater:
         # explicit signals are how a cancel reaches the wait.
         wait = _Wait()
         vsd = self.printer.lookup_object("virtual_sdcard", None)
-        sd_print = bool(vsd is not None and getattr(vsd, "is_cmd_from_sd", bool)())
+        # is_cmd_from_sd() stays true for as long as the SD line runs, also
+        # while it sits in a lock-free wait. The SD line is blocked in that
+        # wait, so a wait started while another SD wait runs came from the
+        # console.
+        wait.sd = bool(
+            vsd is not None
+            and getattr(vsd, "is_cmd_from_sd", bool)()
+            and not any(w.sd for w in self._waits)
+        )
+        sd_print = wait.sd
         # A PAUSE during the wait runs its macro (park, SAVE_GCODE_STATE) right
         # away, but Kalico pauses an SD print only after the current line, and
         # RESUME fails with "SD busy" until then. The rest of the calling macro
         # (PRINT_START) would run from the parked position and RESUME would
-        # restore stale state, so a PAUSE ends the wait with an error instead.
-        pause = self.printer.lookup_object("pause_resume", None)
-        was_paused = bool(getattr(pause, "is_paused", False))
+        # restore stale state, so in an SD print a PAUSE (a change to paused,
+        # also after a RESUME during the wait) ends the wait with an error.
+        # Streamed prints pause on the host side, after the macro, as usual.
+        pause = self.printer.lookup_object("pause_resume", None) if sd_print else None
+        paused = {"value": bool(getattr(pause, "is_paused", False))}
         idle = self.printer.lookup_object("idle_timeout", None) if sd_print else None
 
         def check(eventtime):
             self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
-            if wait.abort is None and not was_paused and getattr(
-                pause, "is_paused", False
-            ):
+            now_paused = bool(getattr(pause, "is_paused", False))
+            if wait.abort is None and now_paused and not paused["value"]:
                 wait.abort = self._PAUSED
+            paused["value"] = now_paused
             if wait.abort is not None:
                 return False
             if idle is not None:
@@ -321,10 +333,14 @@ class ChamberHeater:
         # a cancel, makes print_stats send error_printing as well (accepted:
         # print_stats keeps state "cancelled").
         if wait.abort is not None:
-            if wait.abort == self._PAUSED and sd_print:
+            if wait.abort == self._PAUSED:
                 # The error ends the SD print, so the pause would otherwise
                 # stay set (and a later RESUME would restore this state).
+                # CLEAR_PAUSE leaves sd_paused set, which would make a later
+                # CANCEL_PRINT treat the ended file as a paused SD print.
                 self.gcode.run_script_from_command("CLEAR_PAUSE")
+                if hasattr(pause, "sd_paused"):
+                    pause.sd_paused = False
             raise gcmd.error("%s: %s, wait aborted" % (name, wait.abort))
         if outcome["value"] is WaitOutcome.OFF:
             # Goal set to 0 on purpose (M141 S0) while the print goes on: end
