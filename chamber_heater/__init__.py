@@ -44,7 +44,9 @@ class ChamberHeater:
         self.chamber = None
         self._heater_mode = False
         self._goal = 0.0
-        self._waiting = 0  # count: console waits can overlap a macro wait
+        # One entry per running M191 / CHAMBER_HEATER_WAIT (a console wait can
+        # overlap a macro wait); each holds that wait's abort reason.
+        self._waits: list[dict] = []
         self._shutdown = False
         self._timer = None
         self._last: Decision | None = None
@@ -56,6 +58,7 @@ class ChamberHeater:
 
             def turn_off_heaters(gcmd, _prev=prev):
                 _prev(gcmd)
+                self._abort_waits("heaters turned off")
                 self._goal = 0.0
                 if self.controller is not None:
                     self.controller.clear_pause()
@@ -97,6 +100,11 @@ class ChamberHeater:
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
+        # Sent by virtual_sdcard.do_cancel only, never on a normal print end.
+        self.printer.register_event_handler(
+            "print_stats:cancelled_printing",
+            lambda: self._abort_waits("print cancelled", replace=True),
+        )
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -204,6 +212,14 @@ class ChamberHeater:
             )
         self._wait(gcmd, "CHAMBER_HEATER_WAIT", minimum)
 
+    def _abort_waits(self, reason: str, replace: bool = False) -> None:
+        """Make every running wait raise instead of returning. A cancel macro
+        usually runs TURN_OFF_HEATERS before the SD cancel, so the cancel
+        reason replaces the heaters-off one."""
+        for wait in self._waits:
+            if replace or wait["abort"] is None:
+                wait["abort"] = reason
+
     def _wait(self, gcmd, name: str, minimum: float | None) -> None:
         """Block the command (not the G-code lock) until the chamber is warm."""
         if self.printer.get_start_args().get("debugoutput") is not None:
@@ -216,39 +232,36 @@ class ChamberHeater:
             minimum,
         )
         outcome = {"value": WaitOutcome.WAITING}
-        # Kalico's print cancel never interrupts the wait token, so detect it
-        # here: the SD file that was printing at wait start is gone.
-        sdcard = self.printer.lookup_object("virtual_sdcard", None)
-        sd_file = getattr(sdcard, "current_file", None)
-
-        def print_cancelled() -> bool:
-            return sd_file is not None and sdcard.current_file is not sd_file
+        # Set by _abort_waits (TURN_OFF_HEATERS, SD print cancel). Kalico's
+        # print cancel never fires the wait interrupt token, so these explicit
+        # signals are how a cancel reaches the wait.
+        wait = {"abort": None}
 
         def check(eventtime):
             self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
-            if print_cancelled():
+            if wait["abort"] is not None:
                 return False
             outcome["value"] = cond.check(
                 eventtime, self._current_goal(), self._chamber_temp(eventtime)
             )
             return outcome["value"] is WaitOutcome.WAITING
 
-        self._waiting += 1
+        self._waits.append(wait)
         try:
             gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
-            self._waiting -= 1
-        # The G-code lock is held again here, so a CANCEL_PRINT that ran during
+            self._waits.remove(wait)
+        # The G-code lock is held again here, so a cancel macro that ran during
         # the wait has finished. The rest of the calling macro (PRINT_START) is
-        # still queued; only a G-code error stops it. Like Kalico's own
-        # interrupted waits, this also runs the virtual_sdcard on_error_gcode.
-        if print_cancelled():
+        # still queued, and only a G-code error stops it. During an SD print
+        # that error also runs the [virtual_sdcard] on_error_gcode.
+        if wait["abort"] is not None:
             raise gcmd.error(
-                "%s: print cancelled, skipping the rest of the macro" % name
+                "%s: %s, skipping the rest of the macro" % (name, wait["abort"])
             )
         if outcome["value"] is WaitOutcome.OFF:
-            # Goal set to 0 by hand (M141 S0) while the print goes on: end the
-            # wait and continue, the user took over the fin heater.
+            # Goal set to 0 on purpose (M141 S0) while the print goes on: end
+            # the wait and continue, the user took over the fin heater.
             gcmd.respond_info("%s: chamber goal cleared, wait ended" % name)
             return
         if outcome["value"] is WaitOutcome.TIMEOUT:
@@ -320,7 +333,7 @@ class ChamberHeater:
             "cap": d.cap if d else 0.0,
             "integral": d.integral if d else 0.0,
             "p_term": d.p_term if d else 0.0,
-            "waiting": self._waiting > 0,
+            "waiting": bool(self._waits),
             "watchdog_armed": bool(wd["armed"]),
             "watchdog_elapsed": wd["elapsed"],
         }

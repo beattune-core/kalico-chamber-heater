@@ -212,14 +212,19 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
   *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
   during the wait retargets it. It keeps waiting through a manual pause.
-  *(Fix 2026-12-05, PR #1:)* Kalico's print cancel (`CANCEL_PRINT` → `virtual_sdcard.do_cancel`) never
-  fires the interrupt token, so the wait detects the cancel itself: the SD file that was printing at
-  wait start is gone. After re-taking the lock (so the cancel macro has finished) it raises
-  `<cmd>: print cancelled, skipping the rest of the macro`. The raise is required: the wait runs
-  inside the calling macro (`PRINT_START`), whose remaining commands are already queued, and only a
-  G-code error stops them. Like Kalico's own interrupted waits, it also runs `on_error_gcode`. A
-  goal of 0 with the print still running (`M141 S0` by hand) ends the wait with an info message and
-  the macro continues. Must not regress to "return normally on cancel".
+  *(Fix 2026-12-05, PR #1:)* Kalico's print cancel (`CANCEL_PRINT` → `virtual_sdcard.do_cancel`, or
+  `action:cancel` for streamed prints) never fires the interrupt token. The wait is aborted by two
+  explicit signals instead: (a) the module's `TURN_OFF_HEATERS` wrapper (every common cancel macro
+  calls it, for SD and streamed prints; a hand-typed one also means "stop"), and (b) the
+  `print_stats:cancelled_printing` event (sent only by `do_cancel`, never on a normal print end).
+  Each running wait holds its own abort reason (`_waits` list), so overlapping waits are handled. After
+  re-taking the lock (so the cancel macro has finished) an aborted wait raises
+  `<cmd>: <reason>, skipping the rest of the macro`. The raise is required: the wait runs inside the
+  calling macro (`PRINT_START`), whose remaining commands are already queued, and only a G-code error
+  stops them. During an SD print any G-code error also runs the `[virtual_sdcard]` `on_error_gcode`.
+  A goal of 0 without an abort signal (`M141 S0`, `M191 S0`, chamber target 0) ends the wait with an
+  info message and the macro continues. Not covered: a streamed print cancelled by a macro that never
+  calls `TURN_OFF_HEATERS`. Must not regress to "return normally on cancel".
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.
