@@ -1,0 +1,161 @@
+# kalico-chamber-heater
+
+A [Kalico](https://github.com/KalicoCrew/kalico) plugin that holds a 3D printer's chamber at a goal temperature with a heater element in the airflow ("fin heater") and an air temperature sensor.
+
+It adds `M141` (set chamber temperature), `M191` (set and wait), a manual pause for opening the door, and its own heater watchdog.
+
+## What it does and why
+
+The controller is a two-stage loop. An outer PI controller looks at the chamber air error and decides a target temperature for the fins. Klipper's normal heater PID then holds the fins at that target.
+
+It runs on Klipper's reactor timer, not in a `delayed_gcode` loop. A `delayed_gcode` loop shares the G-code queue, so it stops running during `TEMPERATURE_WAIT`, `M190`/`M109`, `G4` and long macros such as a print-start routine. With a macro loop the fin target stays frozen at its last value through all of those, which causes chamber overshoot at print start. The reactor timer keeps running during G-code waits, so control continues while `M191` waits.
+
+Other behaviour:
+
+- `M191` is a real wait: heating continues, print cancel interrupts it, and it has a configurable timeout.
+- The fin target is capped by a simple thermal-switch model, so the element never targets a temperature that could trip its protection.
+- The module ships its own watchdog for a dead heater or detached fin thermistor (see Safety).
+
+## Requirements
+
+- Kalico (the module uses `klippy/plugins/`; stock Klipper has no plugin loader).
+- A heater for the fins that Klipper controls (for example a `[heater_generic]`), with a thermistor that reads the fin temperature.
+- A chamber air sensor. If it is a `[heater_generic]` (a "fake" heater around a sensor), its target becomes the chamber goal, so Mainsail's chamber field and `SET_HEATER_TEMPERATURE` work. A plain sensor also works; the goal then lives inside the module and is lost on restart.
+- Python 3 and `uv` only if you want to run the tests.
+
+## Install
+
+```bash
+git clone https://github.com/beattune-core/kalico-chamber-heater.git ~/kalico-chamber-heater
+cd ~/kalico-chamber-heater
+./install.sh            # or ./install.sh /path/to/kalico if it is not ~/klipper
+```
+
+`install.sh` is safe to run again. It symlinks `chamber_heater/` into `<kalico>/klippy/plugins/` and adds that path to the checkout's `.git/info/exclude` so it does not show up as untracked. It stops with an error if `klippy/plugins` does not exist (Kalico required).
+
+Add a `[chamber_heater]` section to your printer config (see `examples/chamber_heater.cfg`) and restart Klipper.
+
+To let Moonraker update the plugin, add this to `moonraker.conf`:
+
+```ini
+[update_manager chamber_heater]
+type: git_repo
+path: ~/kalico-chamber-heater
+origin: https://github.com/beattune-core/kalico-chamber-heater.git
+primary_branch: main
+managed_services: klipper
+```
+
+## Configuration
+
+Section `[chamber_heater]`. All values are numbers except the two object names. Invalid values are rejected when Klipper starts, and the error names the option.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fin_heater` | required | Name of the heater the module drives, for example `heater_chamber`. |
+| `chamber_sensor` | required | Chamber air sensor object, for example `heater_generic chamber`. If it is a heater, its target is the goal. |
+| `body_max` | required | Highest safe temperature of the heater body, deg C (> 0). Used in the cap below. |
+| `max_fin_temp` | required | Absolute fin target ceiling, deg C. Must be > 0 and <= the fin heater's `max_temp`. |
+| `cycle_time` | 2.0 | Controller period in seconds, 0.5 to 30. |
+| `kp` | 5.0 | Deg C of fin target per deg C of chamber error. |
+| `ki` | 0.015 | Deg C of fin target per deg C * second of error. |
+| `bias` | 10.0 | Fin target offset above the goal, deg C. |
+| `integral_max` | 40.0 | Upper clamp of the integral term, deg C. |
+| `integral_band` | 2.0 | The integral only accumulates while the chamber is within this many deg C of the goal (`abs(goal - chamber) <= integral_band`). 0 disables the integral. The integral is clamped to `[-bias, integral_max]`. |
+| `min_fin_delta` | 2.0 | If the computed fin target is below chamber + this, the target is set to 0 (no point heating fins that cannot warm the air). |
+| `ratio` | 1.0 | Thermal-switch model factor, > 0. See the cap formula and Safety. |
+| `wait_tolerance` | 1.0 | `M191` releases when chamber >= goal - this, deg C. |
+| `wait_timeout` | 60 | `M191` timeout in minutes. 0 means no timeout. |
+| `full_power` | 0.95 | Fin heater power (0 to 1] at or above which the watchdog counts "full power". |
+| `watchdog_gain` | 2.0 | At full power the fins must rise this many deg C ... |
+| `watchdog_time` | 300 | ... within this many seconds, or Klipper shuts down. |
+| `watchdog_margin` | 5.0 | The watchdog is only armed while fin temp < fin target - margin. Set it so that `max_fin_temp - margin` is below the full-power plateau of your fins. |
+
+Control law, once per `cycle_time`, with error `e = goal - chamber`:
+
+```
+raw    = goal + bias + kp * e + integral
+cap    = min(chamber + (body_max - chamber) / ratio, max_fin_temp)
+target = clamp(raw, 0, cap)          # 0 if target < chamber + min_fin_delta
+```
+
+The integral gathers `ki * e * dt` only inside `integral_band`, and not while that would push further into a clamp (target at the cap with `e > 0`, or target at 0 with `e < 0`). A stalled or late timer can add at most one bounded step.
+
+`cycle_time`, `kp`, `ki`, `bias`, `integral_max`, `integral_band` and `min_fin_delta` can be tuned at runtime. Everything else, including every safety option, is config only.
+
+## G-code reference
+
+| Command | Parameters | Effect |
+|---|---|---|
+| `M141` | `S<temp>` | Set the chamber goal and return. `S0` turns the module off. Clears a manual pause. |
+| `M191` | `S<temp>` | Set the goal and wait until chamber >= goal - `wait_tolerance`. `S0` behaves like `M141 S0` (no wait). Prints temperatures while waiting. Print cancel interrupts it. A goal change during the wait (`M141`) re-targets it; goal 0 ends it. On timeout it raises `M191: chamber did not reach <t> °C within <n> min` and stops the print. |
+| `SET_CHAMBER_HEATER` | `KP=` `KI=` `BIAS=` `INTEGRAL_MAX=` `INTEGRAL_BAND=` `MIN_FIN_DELTA=` | Change tuning at runtime (not saved). With no parameters it prints the current values. Bad values are rejected with an error naming the option and the old values stay. |
+| `CHAMBER_HEATER_STATUS` | none | One line: state, goal, chamber temp, fin temp/target, P term, integral, cap. |
+| `CHAMBER_HEATER_PAUSE` | none | Fin target to 0, integral frozen, watchdog disarmed. Stays paused until resumed. |
+| `CHAMBER_HEATER_RESUME` | none | Back to normal control; the watchdog re-arms from the current fin temperature. |
+
+`TURN_OFF_HEATERS` is extended: after the normal behaviour the module goal is set to 0 and any pause is cleared.
+
+A new goal via `M141`/`M191` also clears a pause, so a print never starts silently paused. The `M191` timeout keeps counting while paused.
+
+The `chamber_heater` status object (for Mainsail/macros, `printer.chamber_heater`) has: `state` (`off`, `heating`, `holding`, `paused`, `fault`), `goal`, `fin_target`, `cap`, `integral`, `p_term`, `waiting`, `watchdog_armed`, `watchdog_elapsed`. Klipper's per-second `Stats` lines in `klippy.log` also carry the state, fin target, integral and cap.
+
+`state` is `fault` when the chamber sensor reads invalid or stale; the fin target is 0 then, and control recovers by itself when readings return.
+
+## Slicer setup
+
+Orca Slicer writes an `M191` at the top of the file when you enable chamber temperature control, before your start G-code runs, so the chamber would heat with the bed cold. Instead, put this in Machine start G-code, before your print-start macro:
+
+```gcode
+M141 S[chamber_temperature]
+PRINT_START ...
+```
+
+Orca then emits no `M191` of its own. In your print-start macro call `M191 S<goal>` where you want to wait, for example after the bed is heating and the toolhead is parked. If the chamber sensor is a `heater_generic`, the macro can read the goal from `printer["heater_generic chamber"].target`.
+
+For a door button, add macros that wrap the pause commands (see `examples/chamber_heater.cfg`):
+
+```gcode
+[gcode_macro CHAMBER_PAUSE]
+gcode:
+    CHAMBER_HEATER_PAUSE
+
+[gcode_macro CHAMBER_RESUME]
+gcode:
+    CHAMBER_HEATER_RESUME
+```
+
+## Safety
+
+- **Own watchdog.** Klipper's `verify_heater` cannot watch a heater whose target keeps moving: while the heater is far below target, every target change puts it back into the lenient "approaching" check. This module checks the fin heater itself. While the heater is at `full_power` or more and the fins are more than `watchdog_margin` below target, the fins must rise `watchdog_gain` deg C within `watchdog_time` seconds. If not, it calls a Klipper shutdown with a message naming the heater. A slow steady rise passes (each rise of `watchdog_gain` restarts the window). A detached fin thermistor reads low and cannot rise, so it is caught too. The watchdog is not armed while paused.
+- **Keep `verify_heater` on the fin heater** as a backstop. The module's own hard over-temperature protection is the cap plus the heater's `max_temp`.
+- **Thermal-switch cap.** The fin target never exceeds `chamber + (body_max - chamber) / ratio`. Leave `ratio` at 1.0. Only go below 1 with real data showing at what temperature your heater's protection trips; it is a model, not a free knob.
+- **Choose `watchdog_margin` for your hardware.** If your fins plateau below `max_fin_temp - 5` at full power, a slow heat-up with the target at the cap, or a goal the heater cannot reach, would trigger the watchdog instead of an `M191` timeout. Set `watchdog_margin` so that `max_fin_temp - watchdog_margin` is below your plateau.
+- **The module owns the fin heater while the goal is above 0.** Any fin target you set by hand is overwritten on the next cycle. Set the goal to 0 (`M141 S0`) to drive the fin heater yourself; while the goal is 0 the module does not touch it.
+- **Door open.** Opening the door lets fans pull room air through the fins and the fin temperature drops quickly while the controller is at full power. Run `CHAMBER_HEATER_PAUSE` before opening it and `CHAMBER_HEATER_RESUME` after closing it. There is no automatic door detection. If you forget, the watchdog shuts Klipper down after about `watchdog_time` seconds.
+- **`wait_timeout: 0` waits forever.** With no timeout, an `M191` that is waiting while the heater is paused (or the goal is unreachable) waits until you cancel the print.
+- On Klipper shutdown the module stops and does not fight Klipper turning the heaters off.
+
+## Tuning
+
+Start from the defaults. Change values live and watch `CHAMBER_HEATER_STATUS` and the temperature graph:
+
+```gcode
+SET_CHAMBER_HEATER KP=6 KI=0.02
+SET_CHAMBER_HEATER INTEGRAL_BAND=3
+SET_CHAMBER_HEATER            ; print current values
+```
+
+Runtime changes are not saved. When you are happy, copy the values into `[chamber_heater]` and restart.
+
+- `bias` and `kp` set how hard the fins are driven for a given error; `ki` removes the remaining steady offset.
+- `integral_band` prevents integral windup during a cold heat-up: the integral stays at its value while the chamber is far from the goal and only starts accumulating near it. Its range goes negative (down to `-bias`) so the integral can cancel `bias` and remove a steady offset above the goal. Set it to 0 to run as a pure P controller with bias.
+- If the chamber rings around the goal, lower `kp` or `ki`. If it sits below the goal, raise `bias` or `ki`.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+The tests cover the control logic with a simple plant simulation and replays of real log data. They need no Klipper.
