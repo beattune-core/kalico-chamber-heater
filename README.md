@@ -115,7 +115,25 @@ PRINT_START ...
 
 Orca then emits no `M191` of its own. In your print-start macro call `M191 S<goal>` where you want to wait, for example after the bed is heating and the toolhead is parked. If the chamber sensor is a `heater_generic`, the macro can read the goal from `printer["heater_generic chamber"].target`.
 
-To start printing before the chamber reaches the goal, set the filament's "Minimal" chamber temperature in Orca and pass it to your macro (Orca emits no command for it), for example `PRINT_START ... CHAMBER_MIN=[chamber_minimal_temperature]`. The macro then waits with `CHAMBER_HEATER_WAIT MINIMUM=<min>` instead of `M191`; the chamber keeps heating to the goal during the rest of the print start.
+### Early start at a minimal chamber temperature
+
+To start printing before the chamber reaches the goal, set the filament's "Minimal" chamber temperature in Orca (next to the chamber Target). Orca emits no command for it, so pass it to your print-start macro:
+
+```gcode
+M141 S[chamber_temperature]
+PRINT_START ... CHAMBER_MIN=[chamber_minimal_temperature]
+```
+
+In the macro, wait with `CHAMBER_HEATER_WAIT` instead of `M191`. It leaves the goal unchanged, and the chamber keeps heating to the goal during the rest of the print start:
+
+```jinja
+{% set goal = printer["heater_generic chamber"].target | float %}
+{% set min_chamber = params.CHAMBER_MIN | default(0) | float %}
+{% if goal > 0 %}
+  # 0/unset or a value at/above the goal: wait for the goal, like M191
+  CHAMBER_HEATER_WAIT MINIMUM={min_chamber if 0 < min_chamber < goal else goal}
+{% endif %}
+```
 
 For a door button, add macros that wrap the pause commands (see `examples/chamber_heater.cfg`):
 
