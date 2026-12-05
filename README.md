@@ -2,7 +2,7 @@
 
 A [Kalico](https://github.com/KalicoCrew/kalico) plugin that holds a 3D printer's chamber at a goal temperature with a heater element in the airflow ("fin heater") and an air temperature sensor.
 
-It adds `M141` (set chamber temperature), `M191` (set and wait), a manual pause for opening the door, and its own heater watchdog.
+It adds `M141` (set chamber temperature), `M191` (set and wait), `CHAMBER_HEATER_WAIT` (wait for a minimum chamber temperature, for an early print start), a manual pause for opening the door, and its own heater watchdog.
 
 ## What it does and why
 
@@ -13,6 +13,7 @@ It runs on Klipper's reactor timer, not in a `delayed_gcode` loop. A `delayed_gc
 Other behaviour:
 
 - `M191` is a real wait: heating continues, print cancel interrupts it, and it has a configurable timeout.
+- Early print start: `CHAMBER_HEATER_WAIT MINIMUM=<t>` releases the print once the chamber reaches a minimum temperature (Orca's "Minimal" chamber temperature) while the chamber keeps heating to the goal. Unlike a macro loop, control keeps running through the rest of the print start, so starting early doesn't cause overshoot. See [Slicer setup](#slicer-setup).
 - The fin target is capped by a simple thermal-switch model, so the element never targets a temperature that could trip its protection.
 - The module ships its own watchdog for a dead heater or detached fin thermistor (see Safety).
 
