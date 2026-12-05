@@ -1,5 +1,7 @@
 # kalico-chamber-heater Implementation Plan
 
+> Note (2026-12-05): integral_band and the [−bias, integral_max] integral clamp were added during execution (user decision); the spec is authoritative where this plan's task text differs.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A Kalico plugin `[chamber_heater]` that runs a two-stage chamber controller on the reactor timer, with a real `M191` wait, manual pause/resume and its own heater watchdog.

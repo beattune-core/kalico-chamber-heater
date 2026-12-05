@@ -66,7 +66,7 @@ Section `[chamber_heater]`. All values are numbers except the two object names. 
 | `ratio` | 1.0 | Thermal-switch model factor, > 0. See the cap formula and Safety. |
 | `wait_tolerance` | 1.0 | `M191` releases when chamber >= goal - this, deg C. |
 | `wait_timeout` | 60 | `M191` timeout in minutes. 0 means no timeout. |
-| `full_power` | 0.95 | Fin heater power (0 to 1] at or above which the watchdog counts "full power". |
+| `full_power` | 0.95 | Fin heater power (0 to 1] at or above which the watchdog counts "full power". It is a fraction of the fin heater's `max_power`, not of 1.0. |
 | `watchdog_gain` | 2.0 | At full power the fins must rise this many deg C ... |
 | `watchdog_time` | 300 | ... within this many seconds, or Klipper shuts down. |
 | `watchdog_margin` | 5.0 | The watchdog is only armed while fin temp < fin target - margin. Set it so that `max_fin_temp - margin` is below the full-power plateau of your fins. |
@@ -81,16 +81,16 @@ target = clamp(raw, 0, cap)          # 0 if target < chamber + min_fin_delta
 
 The integral gathers `ki * e * dt` only inside `integral_band`, and not while that would push further into a clamp (target at the cap with `e > 0`, or target at 0 with `e < 0`). A stalled or late timer can add at most one bounded step.
 
-`cycle_time`, `kp`, `ki`, `bias`, `integral_max`, `integral_band` and `min_fin_delta` can be tuned at runtime. Everything else, including every safety option, is config only.
+`kp`, `ki`, `bias`, `integral_max`, `integral_band` and `min_fin_delta` can be tuned at runtime. Everything else, including every safety option, is config only.
 
 ## G-code reference
 
 | Command | Parameters | Effect |
 |---|---|---|
 | `M141` | `S<temp>` | Set the chamber goal and return. `S0` turns the module off. Clears a manual pause. |
-| `M191` | `S<temp>` | Set the goal and wait until chamber >= goal - `wait_tolerance`. `S0` behaves like `M141 S0` (no wait). Prints temperatures while waiting. Print cancel interrupts it. A goal change during the wait (`M141`) re-targets it; goal 0 ends it. On timeout it raises `M191: chamber did not reach <t> °C within <n> min` and stops the print. |
-| `SET_CHAMBER_HEATER` | `KP=` `KI=` `BIAS=` `INTEGRAL_MAX=` `INTEGRAL_BAND=` `MIN_FIN_DELTA=` | Change tuning at runtime (not saved). With no parameters it prints the current values. Bad values are rejected with an error naming the option and the old values stay. |
-| `CHAMBER_HEATER_STATUS` | none | One line: state, goal, chamber temp, fin temp/target, P term, integral, cap. |
+| `M191` | `S<temp>` | Set the goal and wait until chamber >= goal - `wait_tolerance`. `S0` behaves like `M141 S0` (no wait). Prints temperatures while waiting. Print cancel interrupts it. The wait runs without the G-code lock, so `CHAMBER_HEATER_PAUSE`, `M141`, `SET_HEATER_TEMPERATURE` and `TURN_OFF_HEATERS` work during `M191`, and so do other console commands. A goal change during the wait (`M141`) re-targets it; goal 0 ends it. On timeout it raises `M191: chamber did not reach <t> °C within <n> min` and stops the print. |
+| `SET_CHAMBER_HEATER` | `KP=` `KI=` `BIAS=` `INTEGRAL_MAX=` `INTEGRAL_BAND=` `MIN_FIN_DELTA=` | Change tuning at runtime (not saved). With no parameters it prints the current values. Unknown options, config-only (safety) options and bad values are rejected with an error naming the option, and the old values stay. |
+| `CHAMBER_HEATER_STATUS` | none | One line: state, goal, chamber temp, `fin_target`, `fin_temp`, P term, integral, cap. |
 | `CHAMBER_HEATER_PAUSE` | none | Fin target to 0, integral frozen, watchdog disarmed. Stays paused until resumed. |
 | `CHAMBER_HEATER_RESUME` | none | Back to normal control; the watchdog re-arms from the current fin temperature. |
 
@@ -132,6 +132,7 @@ gcode:
 - **Thermal-switch cap.** The fin target never exceeds `chamber + (body_max - chamber) / ratio`. Leave `ratio` at 1.0. Only go below 1 with real data showing at what temperature your heater's protection trips; it is a model, not a free knob.
 - **Choose `watchdog_margin` for your hardware.** If your fins plateau below `max_fin_temp - 5` at full power, a slow heat-up with the target at the cap, or a goal the heater cannot reach, would trigger the watchdog instead of an `M191` timeout. Set `watchdog_margin` so that `max_fin_temp - watchdog_margin` is below your plateau.
 - **The module owns the fin heater while the goal is above 0.** Any fin target you set by hand is overwritten on the next cycle. Set the goal to 0 (`M141 S0`) to drive the fin heater yourself; while the goal is 0 the module does not touch it.
+- **Before `PID_CALIBRATE` on the fin heater**, set the chamber goal to 0 (`M141 S0`). The module owns the fin heater while the goal is above 0 and would overwrite the calibration target.
 - **Door open.** Opening the door lets fans pull room air through the fins and the fin temperature drops quickly while the controller is at full power. Run `CHAMBER_HEATER_PAUSE` before opening it and `CHAMBER_HEATER_RESUME` after closing it. There is no automatic door detection. If you forget, the watchdog shuts Klipper down after about `watchdog_time` seconds.
 - **`wait_timeout: 0` waits forever.** With no timeout, an `M191` that is waiting while the heater is paused (or the goal is unreachable) waits until you cancel the print.
 - On Klipper shutdown the module stops and does not fight Klipper turning the heaters off.

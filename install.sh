@@ -15,12 +15,20 @@ if [ ! -d "$PLUGINS_DIR" ]; then
     exit 1
 fi
 
+if [ -e "$PLUGINS_DIR/chamber_heater" ] && [ ! -L "$PLUGINS_DIR/chamber_heater" ]; then
+    echo "Error: $PLUGINS_DIR/chamber_heater exists and is not a symlink; move it away and rerun." >&2
+    exit 1
+fi
+
 ln -sfn "$REPO_DIR/chamber_heater" "$PLUGINS_DIR/chamber_heater"
 echo "Linked $PLUGINS_DIR/chamber_heater -> $REPO_DIR/chamber_heater"
 
 EXCLUDE_FILE="$KLIPPER_DIR/.git/info/exclude"
 if [ -d "$KLIPPER_DIR/.git/info" ]; then
     if ! grep -qxF "$EXCLUDE_LINE" "$EXCLUDE_FILE" 2>/dev/null; then
+        if [ -s "$EXCLUDE_FILE" ] && [ -n "$(tail -c1 "$EXCLUDE_FILE")" ]; then
+            echo >> "$EXCLUDE_FILE"
+        fi
         echo "$EXCLUDE_LINE" >> "$EXCLUDE_FILE"
         echo "Added $EXCLUDE_LINE to $EXCLUDE_FILE"
     fi
