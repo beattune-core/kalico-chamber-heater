@@ -18,6 +18,7 @@ class Settings:
     ki: float = 0.015
     bias: float = 10.0
     integral_max: float = 40.0
+    integral_band: float = 2.0
     min_fin_delta: float = 2.0
     ratio: float = 1.0
     wait_tolerance: float = 1.0
@@ -29,12 +30,13 @@ class Settings:
 
 
 # Options that may be changed at runtime; everything else is config-only.
-RUNTIME_TUNABLE = ("kp", "ki", "bias", "integral_max", "min_fin_delta")
+RUNTIME_TUNABLE = ("kp", "ki", "bias", "integral_max", "integral_band", "min_fin_delta")
 
 _NON_NEGATIVE = (
     "kp",
     "ki",
     "integral_max",
+    "integral_band",
     "min_fin_delta",
     "wait_tolerance",
     "wait_timeout",

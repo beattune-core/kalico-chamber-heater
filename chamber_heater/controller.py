@@ -106,8 +106,12 @@ class Controller:
         else:
             dt = min(inp.eventtime - self._last_run, 3 * s.cycle_time)
         self._last_run = inp.eventtime
-        if not ((raw >= cap and e > 0) or (target == 0 and e < 0)):
-            self._integral = min(max(self._integral + s.ki * e * dt, 0.0), s.integral_max)
+        if abs(e) <= s.integral_band and not (
+            (raw >= cap and e > 0) or (target == 0 and e < 0)
+        ):
+            self._integral = min(
+                max(self._integral + s.ki * e * dt, -max(s.bias, 0.0)), s.integral_max
+            )
 
         state = "holding" if chamber >= goal - s.wait_tolerance else "heating"
         shutdown = self.watchdog.update(

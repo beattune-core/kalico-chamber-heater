@@ -18,6 +18,7 @@ def test_defaults_validate(make_settings):
         ("cycle_time", 0.1),
         ("cycle_time", 31),
         ("kp", -1),
+        ("integral_band", -1),
         ("ki", float("nan")),
         ("ratio", 0),
         ("max_fin_temp", 151),
@@ -36,12 +37,13 @@ def test_invalid_values_rejected(make_settings, option, value):
         validate(make_settings(**{option: value}), FIN_MAX_TEMP)
 
 
-def test_tuned_applies_and_keeps_rest(make_settings):
+@pytest.mark.parametrize("name, value", [("kp", 3.0), ("integral_band", 4.0)])
+def test_tuned_applies_and_keeps_rest(make_settings, name, value):
     s = make_settings()
-    t = tuned(s, FIN_MAX_TEMP, kp=3.0)
-    assert t.kp == 3.0
+    t = tuned(s, FIN_MAX_TEMP, **{name: value})
+    assert getattr(t, name) == value
     for f in dataclasses.fields(Settings):
-        if f.name != "kp":
+        if f.name != name:
             assert getattr(t, f.name) == getattr(s, f.name)
 
 

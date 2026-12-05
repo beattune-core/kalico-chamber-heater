@@ -55,6 +55,7 @@ def test_reaches_goal_without_overshoot(make_settings, goal, start):
     chamber = [tr.chamber_temp for tr in traces]
     assert max(chamber) >= goal - s.wait_tolerance
     assert max(chamber) <= goal + 1.5, f"overshoot {max(chamber) - goal:.2f}"
+    assert abs(chamber[-1] - goal) <= 0.5, f"end offset {chamber[-1] - goal:.2f}"
     assert not [d for d in decisions(traces) if d.shutdown]
 
 
@@ -63,7 +64,7 @@ def test_reaches_goal_without_overshoot(make_settings, goal, start):
 def test_integral_stays_in_bounds(make_settings, goal, start):
     s, traces = run(make_settings, goal, 22.0 if start == "cold" else goal - 0.5)
     for d in decisions(traces):
-        assert 0 <= d.integral <= s.integral_max
+        assert -s.bias <= d.integral <= s.integral_max
 
 
 def test_dead_heater_triggers_shutdown(make_settings):
