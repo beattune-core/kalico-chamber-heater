@@ -229,6 +229,14 @@ class ChamberHeater:
             gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
             self._waiting = False
+        # Goal cleared during the wait (print cancel -> TURN_OFF_HEATERS, or
+        # M141 S0). The wait ran without the G-code lock, so the rest of the
+        # calling macro is still queued: raise so it does not run on.
+        if outcome["value"] is WaitOutcome.OFF:
+            raise gcmd.error(
+                "%s: wait aborted, chamber goal was cleared (print cancelled?)"
+                % name
+            )
         if outcome["value"] is WaitOutcome.TIMEOUT:
             raise gcmd.error(
                 "%s: chamber did not reach %.1f °C within %.0f min"
