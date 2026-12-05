@@ -119,7 +119,12 @@ class ChamberHeater:
                     self._abort_waits("heaters turned off")
                     # Through _set_goal: when _prev raised, a heater-mode
                     # chamber still has its target.
-                    self._set_goal(0.0)
+                    try:
+                        self._set_goal(0.0)
+                    except Exception:
+                        # Keep _prev's error as the one raised. When _prev
+                        # succeeded it already turned the chamber heater off.
+                        logging.exception("chamber_heater: clearing the chamber goal failed")
                     self._reset_controller()
 
             gcode.register_command("TURN_OFF_HEATERS", turn_off_heaters, desc=help_text)
@@ -177,16 +182,21 @@ class ChamberHeater:
         vsd = self.printer.lookup_object("virtual_sdcard", None)
         if vsd is None:
             return
-        if hasattr(vsd, "gcode") and _getcurrent is not None:
+        if _getcurrent is None:
+            cause = "the greenlet module could not be imported"
+        elif not hasattr(vsd, "gcode"):
+            cause = "unknown [virtual_sdcard] layout"
+        else:
             if not isinstance(vsd.gcode, _SdDispatch):
                 pause = self.printer.lookup_object("pause_resume", None)
                 vsd.gcode = _SdDispatch(vsd.gcode, pause)
             self._sd_dispatch = vsd.gcode
-        else:
-            logging.warning(
-                "chamber_heater: cannot hook [virtual_sdcard] (unknown layout);"
-                " SD print waits will not hold idle_timeout or abort on PAUSE"
-            )
+            return
+        logging.warning(
+            "chamber_heater: cannot hook [virtual_sdcard] (%s);"
+            " SD print waits will not hold idle_timeout or abort on PAUSE",
+            cause,
+        )
 
     def _handle_ready(self):
         self._timer = self.reactor.register_timer(self._cycle, self.reactor.NOW)
@@ -338,7 +348,10 @@ class ChamberHeater:
     # limit: nobody may be watching the heaters.
     # The push is at least _IDLE_HOLD_MIN seconds so an idle_timeout shorter
     # than the check interval (wait_while checks once a second) cannot fire
-    # between two checks.
+    # between two checks. It also applies in the "Printing" state: otherwise
+    # idle_timeout could switch to "Ready" just after a check and re-arm for
+    # less than a second. The switch to "Ready" then waits until the wait ends.
+    # "Idle" is left alone (its timer is off, and firing it would leave Idle).
 
     _IDLE_HOLD_MIN = 2.0
 
@@ -347,7 +360,7 @@ class ChamberHeater:
         timer = getattr(idle, "timeout_timer", None)
         if timer is None or not timeout > 0:
             return  # idle_timeout disabled (timeout: 0) or unknown: leave it
-        if getattr(idle, "state", None) == "Ready":
+        if getattr(idle, "state", None) in ("Ready", "Printing"):
             hold = max(timeout, self._IDLE_HOLD_MIN)
             self.reactor.update_timer(timer, eventtime + hold)
 
@@ -428,15 +441,19 @@ class ChamberHeater:
             )
             return outcome["value"] is WaitOutcome.WAITING
 
-        self._waits.append(wait)
-        try:
-            gcmd.run_without_gcode_lock(gcmd.wait_while, check)
-        finally:
-            self._waits.remove(wait)  # by identity, see _Wait
-        # A PAUSE macro that held the G-code lock when the last check passed
-        # (it yields before PAUSE_BASE sets is_paused) has finished by now.
-        if wait.abort is None and getattr(pause, "is_paused", False) and not paused["value"]:
-            wait.abort = self._PAUSED
+        # Already aborted (PAUSE earlier in the line): do not release the
+        # G-code lock, or queued console commands would run first.
+        if wait.abort is None:
+            self._waits.append(wait)
+            try:
+                gcmd.run_without_gcode_lock(gcmd.wait_while, check)
+            finally:
+                self._waits.remove(wait)  # by identity, see _Wait
+            # A PAUSE macro that held the G-code lock when the last check
+            # passed (it yields before PAUSE_BASE sets is_paused) has finished
+            # by now.
+            if wait.abort is None and getattr(pause, "is_paused", False) and not paused["value"]:
+                wait.abort = self._PAUSED
         # The G-code lock is held again here, so a cancel macro that ran during
         # the wait has finished. The rest of the calling macro (PRINT_START) is
         # still queued, and only a G-code error stops it. During an SD print

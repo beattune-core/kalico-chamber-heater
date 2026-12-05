@@ -235,7 +235,7 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   the current SD line: at connect the module wraps `virtual_sdcard.gcode` so `run_script` notes that
   greenlet. `is_cmd_from_sd()` is not enough, as it stays set while the SD line sits in any lock-free
   wait, also manual_probe's, and a console wait started then must not count as the SD line) each check pushes `idle_timeout.timeout_timer`
-  to now + max(`idle_timeout`, 2 s) while the state is `Ready` (the floor covers checks 1 s apart), so it fires at the earliest one window after the
+  to now + max(`idle_timeout`, 2 s) while the state is `Ready` or `Printing` (the floor covers checks 1 s apart; holding `Printing` too keeps the switch to `Ready`, which re-arms for `idle_timeout`, from landing between two checks; `Idle` is left alone), so it fires at the earliest one window after the
   wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
   written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
   could leave it raised). Not done with `wait_timeout = 0`: the wait has no limit of its own then,
@@ -250,7 +250,7 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   state. So in an SD print a change of `pause_resume.is_paused` to true during the wait (checked as a
   transition each second, so a RESUME then PAUSE inside the wait counts) aborts it (`print paused`).
   A PAUSE that came during an earlier lock-free step of the same SD line (`is_paused` set when the
-  wait starts but not when the SD line started) aborts it at once. The wrapper notes `is_paused` at
+  wait starts but not when the SD line started) aborts it at once, without releasing the G-code lock (queued console commands must not run first). The wrapper notes `is_paused` at
   each SD line start: a line only starts while the print runs, so a pause set then is a leftover
   (`SDCARD_RESET_FILE` or `SDCARD_PRINT_FILE` during a pause leave `is_paused`/`sd_paused` set) and
   is ignored. After `run_without_gcode_lock` returns (lock held again), the wait checks once more
@@ -274,8 +274,8 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   heats and waits again.
   *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal through `_set_goal(0)` in a
   `finally`, also when the base command raises (a heater in PID calibration; a heater-mode chamber
-  then still has its target).
-  If `virtual_sdcard` is configured but cannot be wrapped, the module logs a warning (SD waits then act
+  then still has its target). If clearing the goal raises too, that is logged, so the base command's error stays the one raised and the controller is still reset.
+  If `virtual_sdcard` is configured but cannot be wrapped (no `greenlet`, or no `gcode` attribute), the module logs a warning naming the cause (SD waits then act
   as console waits). Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
   `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
