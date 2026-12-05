@@ -157,13 +157,13 @@ gcode:
 - **Before `PID_CALIBRATE` on the fin heater**, set the chamber goal to 0 (`M141 S0`). The module owns the fin heater while the goal is above 0 and would overwrite the calibration target.
 - **Door open.** Opening the door lets fans pull room air through the fins and the fin temperature drops quickly while the controller is at full power. Run `CHAMBER_HEATER_PAUSE` before opening it and `CHAMBER_HEATER_RESUME` after closing it. There is no automatic door detection. If you forget, the watchdog shuts Klipper down after about `watchdog_time` seconds.
 - **`wait_timeout: 0` waits forever.** With no timeout, an `M191` that is waiting while the heater is paused (or the goal is unreachable) waits until you cancel the print or `[idle_timeout]` turns the heaters off.
-- **A custom `on_error_gcode` runs again after a cancel during a wait.** The wait has to raise a G-code error to stop the rest of `PRINT_START` (Kalico has no other way to stop a running macro), and during an SD print `virtual_sdcard` answers any error with `on_error_gcode`. The default (`TURN_OFF_HEATERS`) is harmless. If yours parks the head or calls `CANCEL_PRINT`, skip that part when the print was already cancelled, but keep `TURN_OFF_HEATERS` outside the check (Kalico's own `CANCEL_PRINT` leaves the heaters and the chamber goal on):
+- **A custom `on_error_gcode` runs again after a cancel during a wait.** The wait has to raise a G-code error to stop the rest of `PRINT_START` (Kalico has no other way to stop a running macro), and during an SD print `virtual_sdcard` answers any error with `on_error_gcode`. The default (`TURN_OFF_HEATERS`) is harmless. If yours parks the head or does other cleanup, skip that part when the print was already cancelled, but keep `TURN_OFF_HEATERS` outside the check. Don't call `CANCEL_PRINT` from `on_error_gcode`: on a real error (an `M191` timeout, for example) the state is still `printing`, so it would mark the print `cancelled` and the error message would be lost from the print history.
   ```ini
   [virtual_sdcard]
   on_error_gcode:
     TURN_OFF_HEATERS
     {% if printer.print_stats.state != "cancelled" %}
-      CANCEL_PRINT
+      _PARK_AFTER_ERROR  ; your own cleanup macro, not CANCEL_PRINT
     {% endif %}
   ```
 - On Klipper shutdown the module stops and does not fight Klipper turning the heaters off.

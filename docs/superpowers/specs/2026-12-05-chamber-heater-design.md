@@ -227,11 +227,11 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   calls `TURN_OFF_HEATERS`, and an `SDCARD_RESET_FILE`-only cancel (Kalico rejects it while the SD
   work handler sits in the wait, `cmd_from_sd`). Must not regress to "return normally on cancel".
   The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
-  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard. After a cancel it also
+  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup and advises against `CANCEL_PRINT` there (it would turn real errors into `cancelled`). After a cancel it also
   makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
   firing; these waits release it. Each check of a running wait pushes `idle_timeout.timeout_timer`
-  to now + `idle_timeout` while the state is `Ready`, so it fires at the earliest one window after the
+  to now + max(`idle_timeout`, 2 s) while the state is `Ready` (the floor covers checks 1 s apart), so it fires at the earliest one window after the
   wait ends. Otherwise its `TURN_OFF_HEATERS` would abort a long heat-up. The value itself is never
   written (macros and `SET_IDLE_TIMEOUT` see the configured one; an earlier version changed it and
   could leave it raised). Skipped when `wait_timeout = 0` (idle_timeout is then the only limit) and

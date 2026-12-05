@@ -239,6 +239,11 @@ class ChamberHeater:
     # and SET_IDLE_TIMEOUT see stays the configured one, and the printer gets
     # one normal idle window after the wait ends. The wait's own timeout bounds
     # this; with wait_timeout 0 idle_timeout is left alone as the only limit.
+    # The push is at least _IDLE_HOLD_MIN seconds so an idle_timeout shorter
+    # than the check interval (wait_while checks once a second) cannot fire
+    # between two checks.
+
+    _IDLE_HOLD_MIN = 2.0
 
     def _hold_idle_timeout(self, idle, eventtime: float) -> None:
         timeout = getattr(idle, "idle_timeout", 0.0)
@@ -246,7 +251,8 @@ class ChamberHeater:
         if timer is None or not timeout > 0:
             return  # idle_timeout disabled (timeout: 0) or unknown: leave it
         if getattr(idle, "state", None) == "Ready":
-            self.reactor.update_timer(timer, eventtime + timeout)
+            hold = max(timeout, self._IDLE_HOLD_MIN)
+            self.reactor.update_timer(timer, eventtime + hold)
 
     def _wait(self, gcmd, name: str, minimum: float | None) -> None:
         """Block the command (not the G-code lock) until the chamber is warm."""
