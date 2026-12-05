@@ -50,7 +50,7 @@ honserus-specific is hard-coded.
 - Kalico loads plugins from `klippy/plugins/` via `pkgutil.iter_modules`, so a package directory works.
   A plugin name that also exists in `klippy/extras` is an error; `chamber_heater` is free.
 - Kalico has no native `M141`/`M191`. Waits should use `gcmd.wait_while(check)` like `TEMPERATURE_WAIT`
-  in `klippy/extras/heaters.py`, so print cancel interrupts them.
+  in `klippy/extras/heaters.py`. Print cancel does NOT fire the interrupt token; see the M191 fix note below.
 - **`verify_heater` is nearly blind to a moving target.** In `klippy/extras/verify_heater.py`, while the
   fins are more than `hysteresis` below target, any target change re-enters "approaching" mode
   (only +`heating_gain` °C needed within `check_gain_time`, 900 s on honserus), and `last_target` only
@@ -207,11 +207,19 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
 
 - `M141 S<t>`: set goal (no wait). S0 → off. If the chamber sensor is a `heater_generic`, set its
   target (so Mainsail shows it and its `max_temp` applies); otherwise store the goal in the module.
-- `M191 S<t>`: set goal, then wait until Tc ≥ t − `wait_tolerance`. Uses `gcmd.wait_while`, so
-  cancel interrupts it; reports temperatures like M105 while waiting. On timeout raises a G-code error
+- `M191 S<t>`: set goal, then wait until Tc ≥ t − `wait_tolerance`. Uses `gcmd.wait_while` without
+  the G-code lock; reports temperatures like M105 while waiting. On timeout raises a G-code error
   (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
   *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
-  during the wait retargets it and a goal of 0 ends it. It keeps waiting through a manual pause.
+  during the wait retargets it. It keeps waiting through a manual pause.
+  *(Fix 2026-12-05, PR #1:)* Kalico's print cancel (`CANCEL_PRINT` → `virtual_sdcard.do_cancel`) never
+  fires the interrupt token, so the wait detects the cancel itself: the SD file that was printing at
+  wait start is gone. After re-taking the lock (so the cancel macro has finished) it raises
+  `<cmd>: print cancelled, skipping the rest of the macro`. The raise is required: the wait runs
+  inside the calling macro (`PRINT_START`), whose remaining commands are already queued, and only a
+  G-code error stops them. Like Kalico's own interrupted waits, it also runs `on_error_gcode`. A
+  goal of 0 with the print still running (`M141 S0` by hand) ends the wait with an info message and
+  the macro continues. Must not regress to "return normally on cancel".
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.

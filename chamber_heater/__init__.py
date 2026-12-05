@@ -44,7 +44,7 @@ class ChamberHeater:
         self.chamber = None
         self._heater_mode = False
         self._goal = 0.0
-        self._waiting = False
+        self._waiting = 0  # count: console waits can overlap a macro wait
         self._shutdown = False
         self._timer = None
         self._last: Decision | None = None
@@ -216,27 +216,41 @@ class ChamberHeater:
             minimum,
         )
         outcome = {"value": WaitOutcome.WAITING}
+        # Kalico's print cancel never interrupts the wait token, so detect it
+        # here: the SD file that was printing at wait start is gone.
+        sdcard = self.printer.lookup_object("virtual_sdcard", None)
+        sd_file = getattr(sdcard, "current_file", None)
+
+        def print_cancelled() -> bool:
+            return sd_file is not None and sdcard.current_file is not sd_file
 
         def check(eventtime):
             self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
+            if print_cancelled():
+                return False
             outcome["value"] = cond.check(
                 eventtime, self._current_goal(), self._chamber_temp(eventtime)
             )
             return outcome["value"] is WaitOutcome.WAITING
 
-        self._waiting = True
+        self._waiting += 1
         try:
             gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
-            self._waiting = False
-        # Goal cleared during the wait (print cancel -> TURN_OFF_HEATERS, or
-        # M141 S0). The wait ran without the G-code lock, so the rest of the
-        # calling macro is still queued: raise so it does not run on.
-        if outcome["value"] is WaitOutcome.OFF:
+            self._waiting -= 1
+        # The G-code lock is held again here, so a CANCEL_PRINT that ran during
+        # the wait has finished. The rest of the calling macro (PRINT_START) is
+        # still queued; only a G-code error stops it. Like Kalico's own
+        # interrupted waits, this also runs the virtual_sdcard on_error_gcode.
+        if print_cancelled():
             raise gcmd.error(
-                "%s: wait aborted, chamber goal was cleared (print cancelled?)"
-                % name
+                "%s: print cancelled, skipping the rest of the macro" % name
             )
+        if outcome["value"] is WaitOutcome.OFF:
+            # Goal set to 0 by hand (M141 S0) while the print goes on: end the
+            # wait and continue, the user took over the fin heater.
+            gcmd.respond_info("%s: chamber goal cleared, wait ended" % name)
+            return
         if outcome["value"] is WaitOutcome.TIMEOUT:
             raise gcmd.error(
                 "%s: chamber did not reach %.1f °C within %.0f min"
@@ -306,7 +320,7 @@ class ChamberHeater:
             "cap": d.cap if d else 0.0,
             "integral": d.integral if d else 0.0,
             "p_term": d.p_term if d else 0.0,
-            "waiting": self._waiting,
+            "waiting": self._waiting > 0,
             "watchdog_armed": bool(wd["armed"]),
             "watchdog_elapsed": wd["elapsed"],
         }
