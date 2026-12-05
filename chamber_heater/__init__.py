@@ -1,1 +1,290 @@
-"""Kalico chamber heater plugin."""
+"""Kalico chamber heater plugin: Klipper glue.
+
+Parses config, runs the reactor timer and registers G-code commands. All
+control decisions live in the pure core (controller, watchdog, wait).
+"""
+from __future__ import annotations
+
+import dataclasses
+import logging
+import math
+
+from .controller import Controller, Decision, Inputs
+from .settings import RUNTIME_TUNABLE, Settings, SettingsError, tuned, validate
+from .wait import WaitCondition, WaitOutcome
+
+_REQUIRED = ("body_max", "max_fin_temp")
+
+
+class ChamberHeater:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object("gcode")
+        self._config_error = config.error
+        self.fin_name = config.get("fin_heater")
+        self.chamber_name = config.get("chamber_sensor")
+
+        defaults = {
+            f.name: f.default
+            for f in dataclasses.fields(Settings)
+            if f.default is not dataclasses.MISSING
+        }
+        values = {}
+        for f in dataclasses.fields(Settings):
+            if f.name in _REQUIRED:
+                values[f.name] = config.getfloat(f.name)
+            else:
+                values[f.name] = config.getfloat(f.name, defaults[f.name])
+        self._settings = Settings(**values)
+        self.controller: Controller | None = None
+
+        self.pheaters = self.printer.load_object(config, "heaters")
+        self.fin = None
+        self.chamber = None
+        self._heater_mode = False
+        self._goal = 0.0
+        self._waiting = False
+        self._shutdown = False
+        self._timer = None
+        self._last: Decision | None = None
+
+        gcode = self.gcode
+        prev = gcode.register_command("TURN_OFF_HEATERS", None)
+        if prev is not None:
+            help_text = gcode.get_command_help().get("TURN_OFF_HEATERS")
+
+            def turn_off_heaters(gcmd, _prev=prev):
+                _prev(gcmd)
+                self._goal = 0.0
+                if self.controller is not None:
+                    self.controller.clear_pause()
+                self._kick()
+
+            gcode.register_command("TURN_OFF_HEATERS", turn_off_heaters, desc=help_text)
+        gcode.register_command(
+            "M141", self.cmd_M141, desc="Set chamber temperature"
+        )
+        gcode.register_command(
+            "M191", self.cmd_M191, desc="Set chamber temperature and wait"
+        )
+        gcode.register_command(
+            "SET_CHAMBER_HEATER",
+            self.cmd_SET_CHAMBER_HEATER,
+            desc="Show or change chamber heater tuning (KP KI BIAS INTEGRAL_MAX MIN_FIN_DELTA)",
+        )
+        gcode.register_command(
+            "CHAMBER_HEATER_STATUS",
+            self.cmd_STATUS,
+            desc="Report chamber heater state",
+        )
+        gcode.register_command(
+            "CHAMBER_HEATER_PAUSE",
+            self.cmd_PAUSE,
+            desc="Pause the chamber heater (e.g. door open)",
+        )
+        gcode.register_command(
+            "CHAMBER_HEATER_RESUME",
+            self.cmd_RESUME,
+            desc="Resume the chamber heater",
+        )
+
+        self.printer.register_event_handler("klippy:connect", self._handle_connect)
+        self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def _handle_connect(self):
+        self.fin = self.pheaters.lookup_heater(self.fin_name)
+        self.chamber = self.printer.lookup_object(self.chamber_name)
+        self._heater_mode = hasattr(self.chamber, "set_temp")
+        try:
+            validate(self._settings, self.fin.max_temp)
+        except SettingsError as e:
+            raise self._config_error(f"chamber_heater: {e}")
+        self.controller = Controller(self._settings)
+
+    def _handle_ready(self):
+        self._timer = self.reactor.register_timer(self._cycle, self.reactor.NOW)
+
+    def _handle_shutdown(self):
+        self._shutdown = True
+
+    def _kick(self):
+        if self._timer is not None:
+            self.reactor.update_timer(self._timer, self.reactor.NOW)
+
+    # -- helpers -----------------------------------------------------------
+
+    def _current_goal(self) -> float:
+        if self._heater_mode:
+            return self.chamber.get_temp(self.reactor.monotonic())[1]
+        return self._goal
+
+    def _chamber_temp(self, eventtime) -> float | None:
+        temp = self.chamber.get_temp(eventtime)[0]
+        if not math.isfinite(temp) or temp <= 0.0:
+            return None
+        return temp
+
+    def _set_goal(self, value: float) -> None:
+        if self._heater_mode:
+            self.chamber.set_temp(value)
+        else:
+            self._goal = value
+
+    # -- timer -------------------------------------------------------------
+
+    def _fail(self, msg: str):
+        self.printer.invoke_shutdown(msg)
+        return self.reactor.NEVER
+
+    def _cycle(self, eventtime):
+        if self._shutdown:
+            return self.reactor.NEVER
+        try:
+            fin_temp, fin_target = self.fin.get_temp(eventtime)
+            if not math.isfinite(fin_temp):
+                return self._fail(
+                    f"chamber_heater: heater '{self.fin_name}': "
+                    "invalid fin temperature reading"
+                )
+            fin_power = self.fin.get_status(eventtime)["power"]
+            inp = Inputs(
+                eventtime,
+                self._current_goal(),
+                self._chamber_temp(eventtime),
+                fin_temp,
+                fin_target,
+                fin_power,
+            )
+            decision = self.controller.update(inp)
+            self._last = decision
+            if decision.shutdown is not None:
+                return self._fail(
+                    f"chamber_heater: heater '{self.fin_name}': {decision.shutdown}"
+                )
+            if decision.write_target is not None:
+                self.fin.set_temp(decision.write_target)
+            return eventtime + self.controller.settings.cycle_time
+        except Exception as e:
+            logging.exception("chamber_heater cycle failed")
+            return self._fail(f"chamber_heater internal error: {e}")
+
+    # -- G-code ------------------------------------------------------------
+
+    def cmd_M141(self, gcmd):
+        self._set_goal(gcmd.get_float("S", minval=0.0))
+        self.controller.clear_pause()
+        self._kick()
+
+    def cmd_M191(self, gcmd):
+        target = gcmd.get_float("S", minval=0.0)
+        self._set_goal(target)
+        self.controller.clear_pause()
+        self._kick()
+        if target == 0:
+            return
+        if self.printer.get_start_args().get("debugoutput") is not None:
+            return
+        settings = self.controller.settings
+        cond = WaitCondition(
+            self.reactor.monotonic(), settings.wait_timeout, settings.wait_tolerance
+        )
+        outcome = {"value": WaitOutcome.WAITING}
+
+        def check(eventtime):
+            self.gcode.respond_raw(self.pheaters._get_temp(eventtime))
+            outcome["value"] = cond.check(
+                eventtime, self._current_goal(), self._chamber_temp(eventtime)
+            )
+            return outcome["value"] is WaitOutcome.WAITING
+
+        self._waiting = True
+        try:
+            gcmd.wait_while(check)
+        finally:
+            self._waiting = False
+        if outcome["value"] is WaitOutcome.TIMEOUT:
+            raise gcmd.error(
+                "M191: chamber did not reach %.1f °C within %.0f min"
+                % (target, settings.wait_timeout)
+            )
+
+    def cmd_SET_CHAMBER_HEATER(self, gcmd):
+        changes = {}
+        for name in RUNTIME_TUNABLE:
+            value = gcmd.get_float(name.upper(), None)
+            if value is not None:
+                changes[name] = value
+        if changes:
+            try:
+                new = tuned(self.controller.settings, self.fin.max_temp, **changes)
+            except SettingsError as e:
+                raise gcmd.error(str(e))
+            self.controller.set_settings(new)
+        s = self.controller.settings
+        gcmd.respond_info(
+            "chamber_heater: "
+            + " ".join("%s=%g" % (n, getattr(s, n)) for n in RUNTIME_TUNABLE)
+        )
+
+    def cmd_STATUS(self, gcmd):
+        st = self.get_status(self.reactor.monotonic())
+        chamber = self._chamber_temp(self.reactor.monotonic())
+        fin_temp = self.fin.get_temp(self.reactor.monotonic())[0]
+        gcmd.respond_info(
+            "%s goal=%.1f chamber=%s fin=%.1f/%.1f p_term=%.2f integral=%.2f cap=%.1f"
+            % (
+                st["state"],
+                st["goal"],
+                "n/a" if chamber is None else "%.1f" % chamber,
+                st["fin_target"],
+                fin_temp,
+                st["p_term"],
+                st["integral"],
+                st["cap"],
+            )
+        )
+
+    def cmd_PAUSE(self, gcmd):
+        gcmd.respond_info(self.controller.pause())
+        self._kick()
+
+    def cmd_RESUME(self, gcmd):
+        gcmd.respond_info(self.controller.resume())
+        self._kick()
+
+    # -- status ------------------------------------------------------------
+
+    def get_status(self, eventtime):
+        d = self._last
+        wd = (
+            self.controller.watchdog.status(eventtime)
+            if self.controller is not None
+            else {"armed": False, "elapsed": 0}
+        )
+        return {
+            "state": d.state if d else "off",
+            "goal": self._current_goal() if self.chamber is not None else 0.0,
+            "fin_target": d.target if d else 0.0,
+            "cap": d.cap if d else 0.0,
+            "integral": d.integral if d else 0.0,
+            "p_term": d.p_term if d else 0.0,
+            "waiting": self._waiting,
+            "watchdog_armed": bool(wd["armed"]),
+            "watchdog_elapsed": wd["elapsed"],
+        }
+
+    def stats(self, eventtime):
+        st = self.get_status(eventtime)
+        return (
+            st["state"] != "off",
+            "chamber_heater: state=%s goal=%.1f fin_target=%.1f integral=%.2f cap=%.1f"
+            % (st["state"], st["goal"], st["fin_target"], st["integral"], st["cap"]),
+        )
+
+
+def load_config(config):
+    return ChamberHeater(config)
