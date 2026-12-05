@@ -28,24 +28,24 @@ def target_changes():
 
 
 CASES = [
-    ("dead_heater", {}, dead_heater(), True, (300, 302)),
-    ("detached_thermistor", {}, dead_heater(temp=25.0, target=100.0), True, (300, 302)),
-    ("slow_riser", {}, slow_riser(), False, None),
-    ("power_drops", {}, power_drops(), False, None),
-    ("near_target", {}, dead_heater(temp=116.0), False, None),
-    ("target_changes", {}, target_changes(), True, (300, 302)),
-    ("wide_margin", HONSERUS, dead_heater(temp=114.0), False, None),
+    ("dead_heater", {}, dead_heater, True, (300, 302)),
+    ("detached_thermistor", {}, lambda: dead_heater(temp=25.0, target=100.0), True, (300, 302)),
+    ("slow_riser", {}, slow_riser, False, None),
+    ("power_drops", {}, power_drops, False, None),
+    ("near_target", {}, lambda: dead_heater(temp=116.0), False, None),
+    ("target_changes", {}, target_changes, True, (300, 302)),
+    ("wide_margin", HONSERUS, lambda: dead_heater(temp=114.0), False, None),
 ]
 
 
 @pytest.mark.parametrize(
-    "overrides, samples, expect_fire, fire_window",
+    "overrides, make_samples, expect_fire, fire_window",
     [c[1:] for c in CASES],
     ids=[c[0] for c in CASES],
 )
-def test_watchdog_scenarios(make_settings, overrides, samples, expect_fire, fire_window):
+def test_watchdog_scenarios(make_settings, overrides, make_samples, expect_fire, fire_window):
     wd = Watchdog(make_settings(**overrides))
-    fires = [(t, m) for t, m in run(wd, samples) if m]
+    fires = [(t, m) for t, m in run(wd, make_samples()) if m]
     if not expect_fire:
         assert fires == []
         return
@@ -65,8 +65,14 @@ def test_reset_disarms(make_settings):
 
 def test_status_fields(make_settings):
     wd = Watchdog(make_settings())
-    assert wd.status(0.0) == {"armed": False, "reference": None, "elapsed": 0}
+    st = wd.status(0.0)
+    assert st["armed"] is False
+    assert st["reference"] is None
+    assert st["elapsed"] == 0
     wd.update(10.0, 60.0, 120.0, 1.0)
-    assert wd.status(40.0) == {"armed": True, "reference": 60.0, "elapsed": 30.0}
+    st = wd.status(40.0)
+    assert st["armed"] is True
+    assert st["reference"] == 60.0
+    assert st["elapsed"] == 30.0
     wd.update(50.0, 60.0, 120.0, 0.0)
     assert wd.status(60.0)["armed"] is False

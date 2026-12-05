@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 from conftest import HONSERUS
-from plant import Plant, simulate
+from plant import Plant, simulate as _simulate
 
-from chamber_heater.controller import Controller
+from chamber_heater.controller import WRITE_EPSILON, Controller
 from chamber_heater.wait import WaitCondition, WaitOutcome
 
 GOALS = [50, 65]
@@ -13,6 +13,17 @@ GOALS = [50, 65]
 def settle(plant, steps=200000, dt=5.0):
     for _ in range(steps):
         plant.step(dt)
+
+
+def simulate(controller, *args, **kwargs):
+    """Run the sim and check the safety invariant on every step with a decision."""
+    traces = _simulate(controller, *args, **kwargs)
+    limit = controller.settings.max_fin_temp
+    for tr in traces:
+        if tr.decision is not None:
+            assert 0 <= tr.fin_target <= tr.decision.cap + WRITE_EPSILON, tr
+            assert tr.decision.cap <= limit, tr
+    return traces
 
 
 def decisions(traces):
