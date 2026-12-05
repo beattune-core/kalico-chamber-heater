@@ -224,7 +224,15 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   stops them. During an SD print any G-code error also runs the `[virtual_sdcard]` `on_error_gcode`.
   A goal of 0 without an abort signal (`M141 S0`, `M191 S0`, chamber target 0) ends the wait with an
   info message and the macro continues. Not covered: a streamed print cancelled by a macro that never
-  calls `TURN_OFF_HEATERS`. Must not regress to "return normally on cancel".
+  calls `TURN_OFF_HEATERS`, and an `SDCARD_RESET_FILE`-only cancel (Kalico rejects it while the SD
+  work handler sits in the wait, `cmd_from_sd`). Must not regress to "return normally on cancel".
+  The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
+  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard.
+  *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
+  firing; these waits release it. While any wait runs, `idle_timeout.idle_timeout` is raised to one
+  year and restored when the last wait ends (unless changed with `SET_IDLE_TIMEOUT` meanwhile), with a
+  fresh idle window if the state is `Ready`. Otherwise its `TURN_OFF_HEATERS` would abort a long
+  heat-up.
 - `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
   start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
   Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.
