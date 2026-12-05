@@ -117,7 +117,9 @@ class ChamberHeater:
                     # Also when _prev raises (a heater is being PID
                     # calibrated): a cancel macro must still end the waits.
                     self._abort_waits("heaters turned off")
-                    self._goal = 0.0  # _prev already turned off a heater-mode chamber
+                    # Through _set_goal: when _prev raised, a heater-mode
+                    # chamber still has its target.
+                    self._set_goal(0.0)
                     self._reset_controller()
 
             gcode.register_command("TURN_OFF_HEATERS", turn_off_heaters, desc=help_text)
@@ -431,6 +433,10 @@ class ChamberHeater:
             gcmd.run_without_gcode_lock(gcmd.wait_while, check)
         finally:
             self._waits.remove(wait)  # by identity, see _Wait
+        # A PAUSE macro that held the G-code lock when the last check passed
+        # (it yields before PAUSE_BASE sets is_paused) has finished by now.
+        if wait.abort is None and getattr(pause, "is_paused", False) and not paused["value"]:
+            wait.abort = self._PAUSED
         # The G-code lock is held again here, so a cancel macro that ran during
         # the wait has finished. The rest of the calling macro (PRINT_START) is
         # still queued, and only a G-code error stops it. During an SD print

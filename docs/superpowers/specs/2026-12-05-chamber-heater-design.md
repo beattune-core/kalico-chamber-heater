@@ -228,7 +228,7 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   calls `TURN_OFF_HEATERS`, and an `SDCARD_RESET_FILE`-only cancel (Kalico rejects it while the SD
   work handler sits in the wait, `cmd_from_sd`). Must not regress to "return normally on cancel".
   The raise re-runs a custom `[virtual_sdcard] on_error_gcode` after the cancel macro (no other way
-  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup and advises against `CANCEL_PRINT` there (it would turn real errors into `cancelled`). After a cancel it also
+  to stop a macro in Kalico); the README shows a `print_stats.state != "cancelled"` guard around the user's cleanup as one option. mainsail.cfg's `on_error_gcode: CANCEL_PRINT` works too and the README says so: it undoes PAUSE macro side effects, at the cost of real errors ending as `cancelled`. After a cancel it also
   makes `print_stats` send `error_printing` (state stays `cancelled`); accepted, same cause.
   *(idle_timeout:)* Kalico's heater waits hold the G-code lock, which keeps `idle_timeout` from
   firing; these waits release it. During an SD print (the wait runs in the reactor greenlet that runs
@@ -253,7 +253,11 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   wait starts but not when the SD line started) aborts it at once. The wrapper notes `is_paused` at
   each SD line start: a line only starts while the print runs, so a pause set then is a leftover
   (`SDCARD_RESET_FILE` or `SDCARD_PRINT_FILE` during a pause leave `is_paused`/`sd_paused` set) and
-  is ignored.
+  is ignored. After `run_without_gcode_lock` returns (lock held again), the wait checks once more
+  for that transition: a PAUSE macro that held the lock when the last check passed (it yields
+  before `PAUSE_BASE` sets `is_paused`) is only visible then.
+  The print then ends as `error`, or as `cancelled` when `on_error_gcode` runs `CANCEL_PRINT`
+  (the wait still has `current_file` open, so `do_cancel` runs before `note_error`).
   The PAUSE macro's own side effects (Mainsail's PAUSE sets its client `idle_timeout` and stores the
   value for RESUME/CANCEL_PRINT to restore) are undone only if `on_error_gcode` runs the cancel macro
   (mainsail.cfg's `on_error_gcode: CANCEL_PRINT` does); the module does not know them.
@@ -266,8 +270,11 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   SD line goes on. So in the SD line, with `print_stats.state == "cancelled"`, `M141`/`M191` with a goal
   above 0 and `CHAMBER_HEATER_WAIT` raise `<cmd>: print cancelled` before setting or checking the goal
   (a cancel clears the goal, so `CHAMBER_HEATER_WAIT` checks before its "no chamber goal" check).
-  *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal in a `finally`, also when the
-  base command raises (a heater in PID calibration).
+  Streamed prints have no such marker (known gap, in the README): a later `M191` in the same macro
+  heats and waits again.
+  *(TURN_OFF_HEATERS:)* the wrapper aborts the waits and clears the goal through `_set_goal(0)` in a
+  `finally`, also when the base command raises (a heater in PID calibration; a heater-mode chamber
+  then still has its target).
   If `virtual_sdcard` is configured but cannot be wrapped, the module logs a warning (SD waits then act
   as console waits). Streamed and console waits ignore PAUSE: the host pauses a streamed print after the macro.
   `CHAMBER_HEATER_PAUSE` (the heater's own pause) does not abort the wait.
