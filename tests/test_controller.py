@@ -96,7 +96,24 @@ def test_integral_bounded_and_no_windup_at_cap(make_settings):
     decision = run_cycles(controller, 500, chamber_temp=25)
     assert decision.integral == 0
     decision = run_cycles(controller, 2000, start=1000, chamber_temp=64)
-    assert 0 <= decision.integral <= s.integral_max
+    assert decision.integral == s.integral_max  # clamp reached inside the band
+
+
+def test_integral_frozen_outside_band(make_settings):
+    s = make_settings()
+    controller = Controller(s)
+    first = run_cycles(controller, 5, chamber_temp=65 - s.integral_band - 1)
+    last = run_cycles(controller, 100, start=100, chamber_temp=65 - s.integral_band - 1)
+    assert first.integral == last.integral == 0
+
+
+def test_integral_goes_negative_and_saturates_at_minus_bias(make_settings):
+    # With the default min_fin_delta the "target below chamber + delta -> 0" rule stops
+    # integration before -bias is reached, so disable that rule to test the clamp itself.
+    s = make_settings(min_fin_delta=-100)
+    controller = Controller(s)
+    decision = run_cycles(controller, 2000, chamber_temp=66)
+    assert decision.integral == -s.bias
 
 
 def test_late_timer_bounds_integral_step(make_settings):

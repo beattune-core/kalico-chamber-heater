@@ -16,7 +16,7 @@
 - No runtime dependencies beyond Kalico. pytest is a dev-only dependency.
 - Plugin name and config section: `chamber_heater`. Status object name: `chamber_heater`.
 - Core never reads clocks; all timing comes from `eventtime` arguments.
-- Defaults (verbatim from spec): `cycle_time 2.0`, `kp 5.0`, `ki 0.015`, `bias 10.0`, `integral_max 40.0`, `min_fin_delta 2.0`, `ratio 1.0`, `wait_tolerance 1.0`, `wait_timeout 60` (minutes, 0 = none), `full_power 0.95`, `watchdog_gain 2.0`, `watchdog_time 300`. `fin_heater`, `chamber_sensor`, `body_max`, `max_fin_temp` are required.
+- Defaults (verbatim from spec): `cycle_time 2.0`, `kp 5.0`, `ki 0.015`, `bias 10.0`, `integral_max 40.0`, `integral_band 2.0`, `min_fin_delta 2.0`, `ratio 1.0`, `wait_tolerance 1.0`, `wait_timeout 60` (minutes, 0 = none), `full_power 0.95`, `watchdog_gain 2.0`, `watchdog_time 300`. `fin_heater`, `chamber_sensor`, `body_max`, `max_fin_temp` are required.
 - **Added option (deviation, needs user OK):** `watchdog_margin`, default `5.0` (the spec's fixed "target − 5"); honserus sets `15`. Reason in Review Focus #1.
 - Tests: one settings builder (`make_settings`), parametrized tables, assert behaviour/invariants not exact intermediate numbers. Never copy-paste a test per case.
 - No CI, no test steps beyond what this plan lists (user rule).

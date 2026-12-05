@@ -71,7 +71,7 @@ class ChamberHeater:
         gcode.register_command(
             "SET_CHAMBER_HEATER",
             self.cmd_SET_CHAMBER_HEATER,
-            desc="Show or change chamber heater tuning (KP KI BIAS INTEGRAL_MAX MIN_FIN_DELTA)",
+            desc="Show or change chamber heater tuning (KP KI BIAS INTEGRAL_MAX INTEGRAL_BAND MIN_FIN_DELTA)",
         )
         gcode.register_command(
             "CHAMBER_HEATER_STATUS",

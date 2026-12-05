@@ -76,6 +76,7 @@ honserus-specific is hard-coded.
 - **B. Two-stage controller:** outer PI on chamber air sets the fin target; Klipper's PID holds the fins.
   Anti-windup by conditional integration. Same structure as the macro, cleaned up. Picked: removes the
   reasons for the old burst/handoff/rate-limit workarounds instead of porting them.
+  Changed 2026-12-05 after closed-loop sim: integration band + negative integral (user decision).
 
 **How the goal reaches the printer** (picked B)
 - A. Orca "activate temperature control" alone: Orca writes `M191` at the top of the file, before the
@@ -127,7 +128,8 @@ differ from the generic default.
 | `kp` | °C fin per °C chamber error | 5.0 |
 | `ki` | °C fin per °C·s | 0.015 (= old 0.15 per 10 s cycle) |
 | `bias` | fin offset over goal, °C | 10.0 |
-| `integral_max` | integral clamp, °C (lower clamp 0) | 40.0 |
+| `integral_max` | integral clamp, °C (lower clamp −bias) | 40.0 |
+| `integral_band` | integral only accumulates while \| goal − chamber \| ≤ this, °C | 2.0 |
 | `min_fin_delta` | fin target below chamber + this → 0 | 2.0 |
 | `ratio`, `body_max` | thermal-switch model: cap = chamber + (body_max − chamber)/ratio | 1.0, 120 (no generic default for body_max: required) |
 | `max_fin_temp` | absolute fin ceiling (old `air_max`) | required [120] |
@@ -149,8 +151,8 @@ Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
 3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
    cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
    If target < Tc + min_fin_delta → 0.
-   Integrate (I += ki·e·dt, clamp [0, integral_max]) only when it doesn't push further into a clamp:
-   skip when target == cap and e > 0, or target == 0 and e < 0.
+   Integrate (I += ki·e·dt, clamp [−bias, integral_max]) only while |e| ≤ integral_band and it doesn't
+   push further into a clamp: skip when target == cap and e > 0, or target == 0 and e < 0.
 4. Write the fin target when it differs by ≥ 0.1 °C from the fin heater's *actual* current target.
    While the goal is > 0 the module owns the fin heater: a hand-set fin target is overwritten on the
    next cycle (documented: set the goal to 0 to drive the PTC by hand). *(Builder-check call.)*
