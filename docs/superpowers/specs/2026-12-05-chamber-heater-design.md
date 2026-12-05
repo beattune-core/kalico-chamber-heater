@@ -212,6 +212,9 @@ shutdown: the manual pause is the way to open the door; forgetting it ends in a 
   (print stops) and leaves the goal unchanged. S0 → like `M141 S0`, no wait.
   *(Builder-check calls:)* the wait condition reads the current goal on every check, so an `M141`
   during the wait retargets it and a goal of 0 ends it. It keeps waiting through a manual pause.
+- `CHAMBER_HEATER_WAIT MINIMUM=<m>` *(added 2026-12-05 after rollout, user decision: restore the early
+  start, Orca's `chamber_minimal_temperature`)*: same wait as `M191` without setting the goal; releases at
+  Tc ≥ min(m, goal − `wait_tolerance`). Error if the goal is 0 at the call.
   `wait_timeout = 0` means no timeout by the user's explicit choice; the README warns that a pause
   left on then waits until cancelled. A goal the cap can't reach ends in the timeout.
 - `CHAMBER_HEATER_STATUS`: one-line summary (state, goal, chamber, fin target/temp, P and I terms, cap).

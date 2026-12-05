@@ -69,6 +69,11 @@ class ChamberHeater:
             "M191", self.cmd_M191, desc="Set chamber temperature and wait"
         )
         gcode.register_command(
+            "CHAMBER_HEATER_WAIT",
+            self.cmd_CHAMBER_HEATER_WAIT,
+            desc="Wait until the chamber reaches MINIMUM (goal unchanged)",
+        )
+        gcode.register_command(
             "SET_CHAMBER_HEATER",
             self.cmd_SET_CHAMBER_HEATER,
             desc="Show or change chamber heater tuning (KP KI BIAS INTEGRAL_MAX INTEGRAL_BAND MIN_FIN_DELTA)",
@@ -189,11 +194,26 @@ class ChamberHeater:
         self._kick()
         if target == 0:
             return
+        self._wait(gcmd, "M191", None)
+
+    def cmd_CHAMBER_HEATER_WAIT(self, gcmd):
+        minimum = gcmd.get_float("MINIMUM", above=0.0)
+        if self._current_goal() <= 0:
+            raise gcmd.error(
+                "CHAMBER_HEATER_WAIT: no chamber goal set (use M141 first)"
+            )
+        self._wait(gcmd, "CHAMBER_HEATER_WAIT", minimum)
+
+    def _wait(self, gcmd, name: str, minimum: float | None) -> None:
+        """Block the command (not the G-code lock) until the chamber is warm."""
         if self.printer.get_start_args().get("debugoutput") is not None:
             return
         settings = self.controller.settings
         cond = WaitCondition(
-            self.reactor.monotonic(), settings.wait_timeout, settings.wait_tolerance
+            self.reactor.monotonic(),
+            settings.wait_timeout,
+            settings.wait_tolerance,
+            minimum,
         )
         outcome = {"value": WaitOutcome.WAITING}
 
@@ -211,8 +231,8 @@ class ChamberHeater:
             self._waiting = False
         if outcome["value"] is WaitOutcome.TIMEOUT:
             raise gcmd.error(
-                "M191: chamber did not reach %.1f °C within %.0f min"
-                % (self._current_goal(), settings.wait_timeout)
+                "%s: chamber did not reach %.1f °C within %.0f min"
+                % (name, cond.threshold(self._current_goal()), settings.wait_timeout)
             )
 
     def cmd_SET_CHAMBER_HEATER(self, gcmd):

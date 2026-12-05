@@ -89,6 +89,7 @@ The integral gathers `ki * e * dt` only inside `integral_band`, and not while th
 |---|---|---|
 | `M141` | `S<temp>` | Set the chamber goal and return. `S0` turns the module off. Clears a manual pause. |
 | `M191` | `S<temp>` | Set the goal and wait until chamber >= goal - `wait_tolerance`. `S0` behaves like `M141 S0` (no wait). Prints temperatures while waiting. Print cancel interrupts it. The wait runs without the G-code lock, so `CHAMBER_HEATER_PAUSE`, `M141`, `SET_HEATER_TEMPERATURE` and `TURN_OFF_HEATERS` work during `M191`, and so do other console commands. A goal change during the wait (`M141`) re-targets it; goal 0 ends it. On timeout it raises `M191: chamber did not reach <t> °C within <n> min` and stops the print. |
+| `CHAMBER_HEATER_WAIT` | `MINIMUM=<temp>` | Wait like `M191` but release at min(`MINIMUM`, goal - `wait_tolerance`), and leave the goal unchanged: for an early print start while the chamber keeps heating to the goal (Orca's "Minimal" chamber temperature). Errors if no goal is set. Same timeout, cancel, pause and unlocked-wait behaviour as `M191`. |
 | `SET_CHAMBER_HEATER` | `KP=` `KI=` `BIAS=` `INTEGRAL_MAX=` `INTEGRAL_BAND=` `MIN_FIN_DELTA=` | Change tuning at runtime (not saved). With no parameters it prints the current values. Unknown options, config-only (safety) options and bad values are rejected with an error naming the option, and the old values stay. |
 | `CHAMBER_HEATER_STATUS` | none | One line: state, goal, chamber temp, `fin_target`, `fin_temp`, P term, integral, cap. |
 | `CHAMBER_HEATER_PAUSE` | none | Fin target to 0, integral frozen, watchdog disarmed. Stays paused until resumed. |
@@ -112,6 +113,8 @@ PRINT_START ...
 ```
 
 Orca then emits no `M191` of its own. In your print-start macro call `M191 S<goal>` where you want to wait, for example after the bed is heating and the toolhead is parked. If the chamber sensor is a `heater_generic`, the macro can read the goal from `printer["heater_generic chamber"].target`.
+
+To start printing before the chamber reaches the goal, set the filament's "Minimal" chamber temperature in Orca and pass it to your macro (Orca emits no command for it), for example `PRINT_START ... CHAMBER_MIN=[chamber_minimal_temperature]`. The macro then waits with `CHAMBER_HEATER_WAIT MINIMUM=<min>` instead of `M191`; the chamber keeps heating to the goal during the rest of the print start.
 
 For a door button, add macros that wrap the pause commands (see `examples/chamber_heater.cfg`):
 
