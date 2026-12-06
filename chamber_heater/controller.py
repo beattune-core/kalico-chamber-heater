@@ -7,6 +7,14 @@ from .settings import Settings
 from .watchdog import Watchdog
 
 WRITE_EPSILON = 0.1
+# A whole-degree fin target only moves once the unrounded target is this far
+# from it, so sensor noise around an x.5 boundary does not flip it every cycle.
+ROUND_HYSTERESIS = 0.75
+
+
+def _round_half_up(value: float) -> float:
+    whole = math.floor(value)
+    return float(whole + (value - whole >= 0.5))
 
 
 @dataclass(frozen=True)
@@ -100,16 +108,24 @@ class Controller:
         raw = goal + s.bias + p_term + self._integral
         cap = min(chamber + (s.body_max - chamber) / s.ratio, s.max_fin_temp)
         target = min(max(raw, 0.0), cap)
-        if target < chamber + s.min_fin_delta:
+        at_cap = raw >= cap
+        on_threshold = chamber + s.min_fin_delta
+        if target < on_threshold:
             target = 0.0
         else:
-            # Whole degrees for the fin heater (round half up), never above the
-            # cap. Rounded after the min_fin_delta check so rounding never turns
-            # the heater off.
-            whole = math.floor(target)
-            target = float(whole + (target - whole >= 0.5))
-            if target > cap:
-                target = float(math.floor(cap))
+            # Whole degrees for the fin heater, never above the cap. Rounded
+            # after the min_fin_delta check so rounding never turns it off.
+            rounded = self._whole_degrees(target, inp.fin_target)
+            if _round_half_up(target) > cap or rounded > cap:
+                # The cap holds the output below what raw asks for: a clamp,
+                # also when hysteresis would have kept the current target.
+                at_cap = True
+                floored = float(math.floor(cap))
+                # Keep the fractional cap if flooring would drop the target
+                # below the on threshold (it could even fall below the chamber).
+                target = floored if floored >= on_threshold else cap
+            else:
+                target = rounded
 
         if self._last_run is None:
             dt = 0.0
@@ -117,7 +133,7 @@ class Controller:
             dt = min(inp.eventtime - self._last_run, 3 * s.cycle_time)
         self._last_run = inp.eventtime
         if abs(e) <= s.integral_band and not (
-            (raw >= cap and e > 0) or (target == 0 and e < 0)
+            (at_cap and e > 0) or (target == 0 and e < 0)
         ):
             self._integral = min(
                 max(self._integral + s.ki * e * dt, -max(s.bias, 0.0)), s.integral_max
@@ -131,6 +147,15 @@ class Controller:
         return Decision(
             state, self._write(target, inp), target, cap, p_term, self._integral, shutdown
         )
+
+    @staticmethod
+    def _whole_degrees(value: float, current: float) -> float:
+        """Round half up to whole deg C, with hysteresis around the current
+        whole-degree fin target."""
+        if current > 0 and current == math.floor(current):
+            if abs(value - current) < ROUND_HYSTERESIS:
+                return current
+        return _round_half_up(value)
 
     @staticmethod
     def _write(target: float, inp: Inputs) -> float | None:
