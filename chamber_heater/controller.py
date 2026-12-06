@@ -100,12 +100,16 @@ class Controller:
         raw = goal + s.bias + p_term + self._integral
         cap = min(chamber + (s.body_max - chamber) / s.ratio, s.max_fin_temp)
         target = min(max(raw, 0.0), cap)
-        # Whole degrees for the fin heater (round half up), never above the cap.
-        target = float(math.floor(target + 0.5))
-        if target > cap:
-            target = float(math.floor(cap))
         if target < chamber + s.min_fin_delta:
             target = 0.0
+        else:
+            # Whole degrees for the fin heater (round half up), never above the
+            # cap. Rounded after the min_fin_delta check so rounding never turns
+            # the heater off.
+            whole = math.floor(target)
+            target = float(whole + (target - whole >= 0.5))
+            if target > cap:
+                target = float(math.floor(cap))
 
         if self._last_run is None:
             dt = 0.0

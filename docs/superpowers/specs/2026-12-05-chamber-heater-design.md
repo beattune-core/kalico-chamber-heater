@@ -149,11 +149,11 @@ Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
    fin target survives.
 2. **Paused:** fin target stays 0; integral frozen; see Manual pause.
 3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
-   cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap),
-   rounded half up to whole °C (floor(cap) if rounding would exceed cap).
-   If target < Tc + min_fin_delta → 0.
+   cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
+   If target < Tc + min_fin_delta → 0; otherwise round half up to whole °C
+   (floor(cap) if rounding would exceed cap). Rounding never decides on/off.
    Integrate (I += ki·e·dt, clamp [−bias, integral_max]) only while |e| ≤ integral_band and it doesn't
-   push further into a clamp: skip when target == cap and e > 0, or target == 0 and e < 0.
+   push further into a clamp: skip when raw ≥ cap and e > 0, or target == 0 and e < 0.
 4. Write the fin target when it differs by ≥ 0.1 °C from the fin heater's *actual* current target.
    While the goal is > 0 the module owns the fin heater: a hand-set fin target is overwritten on the
    next cycle (documented: set the goal to 0 to drive the PTC by hand). *(Builder-check call.)*
