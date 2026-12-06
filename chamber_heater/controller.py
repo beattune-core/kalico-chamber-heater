@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .settings import Settings
@@ -99,6 +100,10 @@ class Controller:
         raw = goal + s.bias + p_term + self._integral
         cap = min(chamber + (s.body_max - chamber) / s.ratio, s.max_fin_temp)
         target = min(max(raw, 0.0), cap)
+        # Whole degrees for the fin heater (round half up), never above the cap.
+        target = float(math.floor(target + 0.5))
+        if target > cap:
+            target = float(math.floor(cap))
         if target < chamber + s.min_fin_delta:
             target = 0.0
 

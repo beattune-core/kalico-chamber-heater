@@ -77,7 +77,8 @@ Control law, once per `cycle_time`, with error `e = goal - chamber`:
 ```
 raw    = goal + bias + kp * e + integral
 cap    = min(chamber + (body_max - chamber) / ratio, max_fin_temp)
-target = clamp(raw, 0, cap)          # 0 if target < chamber + min_fin_delta
+target = clamp(raw, 0, cap)          # rounded to whole deg C (never above cap)
+                                     # 0 if target < chamber + min_fin_delta
 ```
 
 The integral gathers `ki * e * dt` only inside `integral_band`, and not while that would push further into a clamp (target at the cap with `e > 0`, or target at 0 with `e < 0`). A stalled or late timer can add at most one bounded step.

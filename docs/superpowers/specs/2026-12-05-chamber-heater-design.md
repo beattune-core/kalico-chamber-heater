@@ -149,7 +149,8 @@ Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
    fin target survives.
 2. **Paused:** fin target stays 0; integral frozen; see Manual pause.
 3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
-   cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
+   cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap),
+   rounded half up to whole °C (floor(cap) if rounding would exceed cap).
    If target < Tc + min_fin_delta → 0.
    Integrate (I += ki·e·dt, clamp [−bias, integral_max]) only while |e| ≤ integral_band and it doesn't
    push further into a clamp: skip when target == cap and e > 0, or target == 0 and e < 0.
