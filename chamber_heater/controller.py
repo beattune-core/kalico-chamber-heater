@@ -113,19 +113,19 @@ class Controller:
         if target < on_threshold:
             target = 0.0
         else:
-            # Whole degrees for the fin heater, never above the cap. Rounded
-            # after the min_fin_delta check so rounding never turns it off.
-            rounded = self._whole_degrees(target, inp.fin_target)
-            if _round_half_up(target) > cap or rounded > cap:
-                # The cap holds the output below what raw asks for: a clamp,
-                # also when hysteresis would have kept the current target.
-                at_cap = True
-                floored = float(math.floor(cap))
-                # Keep the fractional cap if flooring would drop the target
-                # below the on threshold (it could even fall below the chamber).
-                target = floored if floored >= on_threshold else cap
-            else:
-                target = rounded
+            # Whole degrees for the fin heater, kept within
+            # [ceil(on_threshold), floor(cap)] so rounding never drops it below
+            # the on threshold (or the chamber) and never lifts it above the
+            # cap. With no whole degree in that range, keep the unrounded value.
+            lo = max(float(math.ceil(on_threshold)), 1.0)  # 0 would mean off
+            hi = float(math.floor(cap))
+            if lo <= hi:
+                plain = _round_half_up(target)
+                if plain > hi:
+                    # The cap holds the output below what plain rounding of
+                    # raw asks for: a clamp for anti-windup.
+                    at_cap = True
+                target = self._whole_degrees(target, inp.fin_target, lo, hi)
 
         if self._last_run is None:
             dt = 0.0
@@ -149,13 +149,13 @@ class Controller:
         )
 
     @staticmethod
-    def _whole_degrees(value: float, current: float) -> float:
-        """Round half up to whole deg C, with hysteresis around the current
-        whole-degree fin target."""
-        if current > 0 and current == math.floor(current):
+    def _whole_degrees(value: float, current: float, lo: float, hi: float) -> float:
+        """Round half up to whole deg C within [lo, hi], with hysteresis
+        around the current whole-degree fin target if it is in that range."""
+        if lo <= current <= hi and current == math.floor(current):
             if abs(value - current) < ROUND_HYSTERESIS:
                 return current
-        return _round_half_up(value)
+        return min(max(_round_half_up(value), lo), hi)
 
     @staticmethod
     def _write(target: float, inp: Inputs) -> float | None:
