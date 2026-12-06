@@ -153,12 +153,14 @@ Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
    If target < Tc + min_fin_delta → 0; otherwise round half up to whole °C within
    [ceil(Tc + min_fin_delta), floor(cap)], keeping the last whole-degree target the controller chose
    (not the heater's actual target, so a hand-set value is still overwritten) while it is in that range
-   and the unrounded value is within 0.75 °C of it. A step away from it lands at least 0.25 °C inside the
-   limits that follow Tc: the on threshold always, the cap only when ratio ≠ 1 and the body_max term is
-   the lower one. With no whole degree in range the unrounded target is used. Rounding never decides
+   and the unrounded value is within 0.75 °C of it (also across a switch-off at the threshold). A step
+   away from a kept target lands at least 0.25 °C inside the limits that follow Tc (the on threshold
+   always, the cap only when ratio ≠ 1 and the body_max term is the lower one), and stays put if no such
+   degree lies on the way; a kept target pushed out of range goes to plain rounding clamped to the range,
+   with no margin. The target is never below 1 °C. With no whole degree in range the unrounded target is used. Rounding never decides
    on/off and never drops the target below the threshold; a target ≤ 0 is off.
    Integrate (I += ki·e·dt, clamp [−bias, integral_max]) only while |e| ≤ integral_band and it doesn't
-   push further into a clamp: skip when the cap holds the target (raw ≥ cap, or plain rounding would exceed the cap's whole-degree limit) and e > 0,
+   push further into a clamp: skip when the cap holds the target (raw ≥ cap, or plain rounding would exceed the upper whole-degree limit in use: floor(cap), or on a step with a moving cap floor(cap − 0.25) but not below the kept target) and e > 0,
    or target == 0 and e < 0.
 4. Write the fin target when it differs by ≥ 0.1 °C from the fin heater's *actual* current target.
    While the goal is > 0 the module owns the fin heater: a hand-set fin target is overwritten on the

@@ -118,8 +118,10 @@ class Controller:
         at_cap = raw >= cap
         on_threshold = chamber + s.min_fin_delta
         if target <= 0 or target < on_threshold:
+            # _whole is kept: when on/off chatters at the threshold, the next
+            # on cycle steps from it with the margin instead of picking a new
+            # degree each time.
             target = 0.0
-            self._whole = 0.0
         else:
             # Whole degrees for the fin heater. Rounded after the on/off
             # decision, so rounding never turns it off.
@@ -153,8 +155,9 @@ class Controller:
     def _whole_degrees(
         self, value: float, on_threshold: float, cap: float, cap_moves: bool
     ) -> tuple[float, bool]:
-        """Whole deg C fin target for the unrounded value, and whether the cap
-        holds it below plain rounding (a clamp for anti-windup).
+        """Whole deg C fin target for the unrounded value, and whether the
+        upper limit in use holds it below plain rounding (a clamp for
+        anti-windup).
 
         The target always lies within [ceil(on_threshold), floor(cap)]; with
         no whole degree in that range the unrounded value is used. The last
@@ -163,8 +166,11 @@ class Controller:
         and the value is within ROUND_HYSTERESIS of it. The limits follow the
         chamber reading, so a step away from a kept target stays STEP_MARGIN
         inside them: down only to a degree at least that far above the on
-        threshold, up only to one at least that far below a moving cap. Noise
-        on a limit then cannot flip the target every cycle.
+        threshold, up only to one at least that far below a moving cap, or not
+        at all if no such degree lies between the kept target and plain
+        rounding. Noise on a limit then cannot flip the target every cycle. A
+        kept target that has fallen out of range is replaced by plain rounding
+        clamped to the range, with no margin.
         """
         current = self._whole
         plain = _round_half_up(value)
@@ -173,7 +179,7 @@ class Controller:
         if current > 0 and lo <= current <= hi:
             if abs(value - current) < ROUND_HYSTERESIS:
                 return current, plain > hi
-            lo = min(float(math.ceil(on_threshold + STEP_MARGIN)), current)
+            lo = min(max(float(math.ceil(on_threshold + STEP_MARGIN)), 1.0), current)
             if cap_moves:
                 hi = max(float(math.floor(cap - STEP_MARGIN)), current)
         if lo > hi:
