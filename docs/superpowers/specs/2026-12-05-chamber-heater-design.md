@@ -151,11 +151,14 @@ Inputs: goal G, chamber temp Tc, fin temp Tf, fin power P, eventtime.
 3. **Run:** e = G − Tc. Raw = G + bias + kp·e + I.
    cap = min(Tc + (body_max − Tc)/ratio, max_fin_temp). Target = clamp(raw, 0, cap).
    If target < Tc + min_fin_delta → 0; otherwise round half up to whole °C within
-   [ceil(Tc + min_fin_delta), floor(cap)], keeping the current whole-degree fin target while it is in
-   that range and the unrounded value is within 0.75 °C of it. With no whole degree in that range the
-   unrounded target is used. Rounding never decides on/off and never drops the target below the threshold.
+   [ceil(Tc + min_fin_delta), floor(cap)], keeping the last whole-degree target the controller chose
+   (not the heater's actual target, so a hand-set value is still overwritten) while it is in that range
+   and the unrounded value is within 0.75 °C of it. A step away from it lands at least 0.25 °C inside the
+   limits that follow Tc: the on threshold always, the cap only when ratio ≠ 1 and the body_max term is
+   the lower one. With no whole degree in range the unrounded target is used. Rounding never decides
+   on/off and never drops the target below the threshold; a target ≤ 0 is off.
    Integrate (I += ki·e·dt, clamp [−bias, integral_max]) only while |e| ≤ integral_band and it doesn't
-   push further into a clamp: skip when the cap holds the target (raw ≥ cap, or plain rounding would exceed floor(cap)) and e > 0,
+   push further into a clamp: skip when the cap holds the target (raw ≥ cap, or plain rounding would exceed the cap's whole-degree limit) and e > 0,
    or target == 0 and e < 0.
 4. Write the fin target when it differs by ≥ 0.1 °C from the fin heater's *actual* current target.
    While the goal is > 0 the module owns the fin heater: a hand-set fin target is overwritten on the
