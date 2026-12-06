@@ -77,10 +77,13 @@ Control law, once per `cycle_time`, with error `e = goal - chamber`:
 ```
 raw    = goal + bias + kp * e + integral
 cap    = min(chamber + (body_max - chamber) / ratio, max_fin_temp)
-target = clamp(raw, 0, cap)          # 0 if target < chamber + min_fin_delta
+target = clamp(raw, 0, cap)          # 0 if target < chamber + min_fin_delta,
+                                     # else rounded to whole deg C (never above cap)
 ```
 
-The integral gathers `ki * e * dt` only inside `integral_band`, and not while that would push further into a clamp (target at the cap with `e > 0`, or target at 0 with `e < 0`). A stalled or late timer can add at most one bounded step.
+Rounding stays within `ceil(chamber + min_fin_delta)` and `floor(cap)`, so it never drops the target below the on threshold or lifts it above the cap. If no whole degree fits in that range, the unrounded target is used. The last whole-degree target the module chose is kept while it stays in that range and the unrounded value is less than 0.75 degC away from it, so sensor noise does not flip it every cycle. Both limits follow the chamber reading, so a step away from a kept target only goes to a degree at least 0.25 degC inside them (a cap set by `max_fin_temp`, or with `ratio` 1, is fixed and used as is); if no such degree lies on the way, the target stays where it is. A kept target that a limit has pushed out of range moves to the nearest whole degree inside it, with no margin. The kept target survives a switch-off at the threshold, so noise on a limit causes at most one step, not a flip every cycle.
+
+The integral gathers `ki * e * dt` only inside `integral_band`, and not while that would push further into a clamp (target held by the cap with `e > 0`, or target at 0 with `e < 0`). A stalled or late timer can add at most one bounded step.
 
 `kp`, `ki`, `bias`, `integral_max`, `integral_band` and `min_fin_delta` can be tuned at runtime. Everything else, including every safety option, is config only.
 
