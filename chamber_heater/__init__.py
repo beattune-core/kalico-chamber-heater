@@ -380,7 +380,10 @@ class ChamberHeater:
         if hasattr(pause, "sd_paused"):
             pause.sd_paused = False
         try:
-            gcmd.run_script("CLEAR_PAUSE")
+            if hasattr(gcmd, "run_script"):
+                gcmd.run_script("CLEAR_PAUSE")
+            else:  # Kalico bleeding-edge-v2
+                self.gcode.run_script_from_command("CLEAR_PAUSE")
         except Exception:
             # Keep the wait's own error as the one raised.
             logging.exception("chamber_heater: CLEAR_PAUSE failed")
@@ -446,7 +449,15 @@ class ChamberHeater:
         if wait.abort is None:
             self._waits.append(wait)
             try:
-                gcmd.run_without_gcode_lock(gcmd.wait_while, check)
+                run_unlocked = getattr(gcmd, "run_without_gcode_lock", None)
+                if run_unlocked is not None:
+                    run_unlocked(gcmd.wait_while, check)
+                else:
+                    # Kalico bleeding-edge-v2 has no per-command lock release:
+                    # wait holding the lock, like TEMPERATURE_WAIT. Console
+                    # commands queue until the wait ends; HEATER_INTERRUPT
+                    # aborts it.
+                    self.printer.wait_while(check)
             finally:
                 self._waits.remove(wait)  # by identity, see _Wait
             # A PAUSE macro that held the G-code lock when the last check
