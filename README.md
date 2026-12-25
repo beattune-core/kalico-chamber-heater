@@ -112,20 +112,26 @@ The `chamber_heater` status object (for Mainsail/macros, `printer.chamber_heater
 Orca Slicer writes an `M191` at the top of the file when you enable chamber temperature control, before your start G-code runs, so the chamber would heat with the bed cold. Instead, put this in Machine start G-code, before your print-start macro:
 
 ```gcode
+{if activate_chamber_temp_control[0]}
 M141 S[chamber_temperature]
+{endif}
 PRINT_START ...
 ```
 
-Orca then emits no `M191` of its own. In your print-start macro call `M191 S<goal>` where you want to wait, for example after the bed is heating and the toolhead is parked. If the chamber sensor is a `heater_generic`, the macro can read the goal from `printer["heater_generic chamber"].target`.
+Orca then emits no `M191` of its own. The `{if}` keeps the filament's "Activate temperature control" checkbox working: unticked, no `M141` is sent, so the chamber is left as it is (a running preheat keeps going) and Orca adds nothing either, as it only writes its own `M191` when the box is ticked. Unticking it in the filament profile without saving is a quick way to skip the chamber for calibration prints. In your print-start macro call `M191 S<goal>` where you want to wait, for example after the bed is heating and the toolhead is parked. If the chamber sensor is a `heater_generic`, the macro can read the goal from `printer["heater_generic chamber"].target`.
 
 ### Early start at a minimal chamber temperature
 
 To start printing before the chamber reaches the goal, set the filament's "Minimal" chamber temperature in Orca (next to the chamber Target). Orca emits no command for it, so pass it to your print-start macro:
 
 ```gcode
+{if activate_chamber_temp_control[0]}
 M141 S[chamber_temperature]
-PRINT_START ... CHAMBER_MIN=[chamber_minimal_temperature]
+{endif}
+PRINT_START ... CHAMBER_MIN={if activate_chamber_temp_control[0]}[chamber_minimal_temperature]{else}0{endif}
 ```
+
+With the checkbox unticked, `CHAMBER_MIN` is 0, so the macro below does not wait.
 
 In the macro, wait with `CHAMBER_HEATER_WAIT` instead of `M191`. It leaves the goal unchanged, and the chamber keeps heating to the goal during the rest of the print start:
 
